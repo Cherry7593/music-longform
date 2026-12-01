@@ -13,22 +13,37 @@ export interface GroupResult { groups: BatchGroup[]; issues: string[]; reason?: 
 
 /** Also used for manual transfers; never silently adds, drops or duplicates a selected track. */
 export function validateGroups(request: BatchRequest, assets: BatchAssetSnapshot[], input: BatchGroupInput[]): GroupResult {
-  const issues: string[] = []
-  if (!batchRequestSchema.safeParse(request).success) return { groups: [], issues: ['批量参数不正确，请检查素材数量和最短时长。'], reason: 'invalid' }
+  if (!batchRequestSchema.safeParse(request).success) return invalidRequest()
   const byId = new Map(assets.map(asset => [asset.id, asset]))
-  if (byId.size !== assets.length) issues.push('素材快照标识重复')
+  return validatePrepared(request, prepareValidation(request, byId, assets.length), input)
+}
+
+function invalidRequest(): GroupResult {
+  return { groups: [], issues: ['批量参数不正确，请检查素材数量和最短时长。'], reason: 'invalid' }
+}
+
+function prepareValidation(request: BatchRequest, byId: Map<string, BatchAssetSnapshot>, assetCount: number) {
+  const issues: string[] = []
+  if (byId.size !== assetCount) issues.push('素材快照标识重复')
   const audio = request.audioIds.map(id => byId.get(id))
   if (audio.some(a => !a || a.kind !== 'audio' || !Number.isFinite(a.durationSeconds) || a.durationSeconds! <= 0 || a.durationSeconds! > 21600)) issues.push('音乐缺失或真实时长无效')
   const hashes = audio.filter(a => a?.sha256).map(a => a!.sha256.toLowerCase())
   if (new Set(hashes).size !== hashes.length) issues.push('所选音乐包含内容完全相同的文件，请取消重复素材')
   if (request.imageIds.some(id => byId.get(id)?.kind !== 'image')) issues.push('图片素材缺失')
+  const selected = new Set(request.audioIds)
+  const sources = new Map(audio.filter((a): a is BatchAssetSnapshot => !!a).map(a => [a.id, { id: a.id, durationSeconds: a.durationSeconds ?? 0 }]))
+  return { issues, selected, sources }
+}
+
+function validatePrepared(request: BatchRequest, prepared: ReturnType<typeof prepareValidation>, input: BatchGroupInput[]): GroupResult {
+  const issues = [...prepared.issues]
+  const { selected, sources } = prepared
   if (input.length !== request.imageIds.length || input.some((g, i) => g.imageId !== request.imageIds[i])) issues.push('每张所选图片必须且只能对应一个视频')
   const assigned = input.flatMap(g => g.audioIds)
-  const selected = new Set(request.audioIds)
   if (assigned.length !== selected.size || new Set(assigned).size !== assigned.length || assigned.some(id => !selected.has(id))) issues.push('所选音乐必须全部分配一次，不能遗漏或重复')
-  const sources = audio.filter((a): a is BatchAssetSnapshot => !!a).map(a => ({ id: a.id, durationSeconds: a.durationSeconds ?? 0 }))
   const groups = input.map((group, index) => {
-    const timeline = calculateTimeline(batchDraft(request, group), sources)
+    const tracks = group.audioIds.map(id => sources.get(id) ?? { id, durationSeconds: 0 })
+    const timeline = calculateTimeline(batchDraft(request, group), tracks)
     const problems = [...timeline.issues]
     if (timeline.outputSeconds + EPSILON < request.minimumSeconds) problems.push(`不足最短时长，还差 ${Math.ceil(request.minimumSeconds - timeline.outputSeconds)} 秒`)
     if (problems.length) issues.push(`视频 ${index + 1}：${problems.join('；')}`)
@@ -39,7 +54,7 @@ export function validateGroups(request: BatchRequest, assets: BatchAssetSnapshot
 
 /** Bounded deterministic LPT + local move/swap repair + small-instance branch search. */
 export function planGroups(request: BatchRequest, assets: BatchAssetSnapshot[]): GroupResult {
-  if (!batchRequestSchema.safeParse(request).success) return { groups: [], issues: ['批量参数不正确，请检查素材数量和最短时长。'], reason: 'invalid' }
+  if (!batchRequestSchema.safeParse(request).success) return invalidRequest()
   const byId = new Map(assets.map(a => [a.id, a]))
   const count = request.imageIds.length
   const empty = request.imageIds.map(imageId => ({ imageId, audioIds: [] as string[] }))
@@ -52,11 +67,25 @@ export function planGroups(request: BatchRequest, assets: BatchAssetSnapshot[]):
   const seconds = (ids: string[]): number => ids.reduce((sum, id) => sum + duration(id), 0) - Math.max(0, ids.length - 1) * overlap
   const ordered = [...request.audioIds].sort((a, b) => duration(b) - duration(a) || sourceOrder.get(a)! - sourceOrder.get(b)!)
   const bins = empty.map(() => [] as string[])
+  const rawSums = bins.map(() => 0)
+  const binSeconds = bins.map(() => 0)
   for (const id of ordered) {
-    const choices = bins.map((ids, index) => ({ index, length: ids.length, seconds: seconds(ids) }))
-    const fitting = choices.filter(item => item.length < 100 && item.seconds + duration(id) - (item.length ? overlap : 0) <= 21600 + EPSILON)
-    const best = (fitting.length ? fitting : choices).sort((a, b) => a.seconds - b.seconds || a.length - b.length || a.index - b.index)[0]
-    bins[best.index].push(id)
+    const trackSeconds = duration(id)
+    let best = 0
+    let bestFits = false
+    for (let i = 0; i < count; i++) {
+      const length = bins[i].length
+      const fits = length < 100 && binSeconds[i] + trackSeconds - (length ? overlap : 0) <= 21600 + EPSILON
+      // Prefer a fitting bin, then the shortest load, fewest tracks, and lowest index.
+      if (fits !== bestFits ? fits : binSeconds[i] < binSeconds[best] || (binSeconds[i] === binSeconds[best] && length < bins[best].length)) {
+        best = i
+        bestFits = fits
+      }
+    }
+    bins[best].push(id)
+    // Keep the original addition order: incremental net loads can round differently.
+    rawSums[best] += trackSeconds
+    binSeconds[best] = rawSums[best] - (bins[best].length - 1) * overlap
   }
   const raw = request.audioIds.reduce((sum, id) => sum + duration(id), 0)
   const total = raw - Math.max(0, request.audioIds.length - count) * overlap
@@ -64,7 +93,8 @@ export function planGroups(request: BatchRequest, assets: BatchAssetSnapshot[]):
     : request.audioIds.length > count * 100 ? '选曲数量超过每个视频 100 首的容量，请减少音乐或增加图片'
     : total + EPSILON < count * request.minimumSeconds ? `音乐总时长不足，扣除转场后还差 ${Math.ceil(count * request.minimumSeconds - total)} 秒`
     : total > count * 21600 + EPSILON ? '音乐总时长超过每个视频 6 小时的容量，请减少音乐或增加图片' : undefined
-  const result = (groups: string[][]): GroupResult => validateGroups(request, assets, groups.map((ids, i) => ({
+  const prepared = prepareValidation(request, byId, assets.length)
+  const result = (groups: string[][]): GroupResult => validatePrepared(request, prepared, groups.map((ids, i) => ({
     imageId: request.imageIds[i], audioIds: [...ids].sort((a, b) => sourceOrder.get(a)! - sourceOrder.get(b)!)
   })))
   let bestResult = result(bins)
@@ -98,9 +128,9 @@ export function planGroups(request: BatchRequest, assets: BatchAssetSnapshot[]):
         }
       }
     }
+    if (!improved) break
     bestResult = result(bins)
     if (!bestResult.issues.length) return bestResult
-    if (!improved) break
   }
   if (ordered.length <= 24 && count <= 6) {
     let nodes = 30000

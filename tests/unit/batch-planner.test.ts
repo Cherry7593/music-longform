@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { batchDraft, planGroups, validateGroups } from '../../src/shared/batch-planner'
-import { DEFAULT_BATCH_OPTIONS } from '../../src/shared/batch-schemas'
+import { batchRequestSchema, DEFAULT_BATCH_OPTIONS } from '../../src/shared/batch-schemas'
 import type { BatchAssetSnapshot, BatchRequest } from '../../src/shared/library-types'
 
 function fixture(seconds: number[], images = 3, minimumSeconds = 3600) {
@@ -102,6 +102,39 @@ describe('whole-song batch planning', () => {
   it.each([0, 59, 21601, NaN, Infinity])('rejects minimum %s', minimum => {
     const f = fixture([100], 1, minimum)
     expect(planGroups(f.request, f.assets).reason).toBe('invalid')
+  })
+  it('keeps fractional LPT ties based on raw sums before subtracting overlap', () => {
+    const f = fixture([60.3, 60.1, 60, 60.3, 60, 60.4, 60, 60.4, 60.3, 60.3, 60.2, 60.2, 60.2, 60, 60.3, 60.4], 3, 60)
+    f.request.transitionSeconds = 2.3
+    const result = planGroups(f.request, f.assets)
+    expect(result.issues).toEqual([])
+    expect(result.groups.map(g => g.audioIds.map(id => f.request.audioIds.indexOf(id)))).toEqual([
+      [0, 5, 6, 9, 12], [1, 3, 4, 7, 14], [2, 8, 10, 11, 13, 15]
+    ])
+  })
+  it('plans 10000 equal tracks into 100 deterministic full groups', () => {
+    const f = fixture(Array(10000).fill(63.25), 100, 6000)
+    const result = planGroups(f.request, f.assets)
+    expect(result.issues).toEqual([])
+    for (const [index, group] of result.groups.entries()) {
+      expect(group.audioIds).toEqual(Array.from({ length: 100 }, (_, row) => f.request.audioIds[100 * row + index]))
+      expect(group.durationSeconds).toBe(6028)
+    }
+  })
+  it('does not reread assigned track durations for each LPT placement', () => {
+    const f = fixture(Array(300).fill(63.25), 3, 6000)
+    let reads = 0
+    for (const asset of f.assets.slice(0, 300)) Object.defineProperty(asset, 'durationSeconds', { get: () => { reads++; return 63.25 } })
+    expect(planGroups(f.request, f.assets).issues).toEqual([])
+    expect(reads).toBeLessThan(300 * 30)
+  })
+  it('parses the fixed request only once throughout unsuccessful search', () => {
+    const f = fixture([70, 70, 70], 2, 100)
+    const parse = vi.spyOn(batchRequestSchema, 'safeParse')
+    try {
+      expect(planGroups(f.request, f.assets).reason).toBe('search-exhausted')
+      expect(parse).toHaveBeenCalledTimes(1)
+    } finally { parse.mockRestore() }
   })
   it('does not mutate request or asset metadata', () => {
     const f = fixture([80, 60, 35, 30], 2, 60)
