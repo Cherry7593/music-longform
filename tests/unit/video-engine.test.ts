@@ -9,7 +9,6 @@ import { AppError } from '../../src/main/providers/http'
 import { assertLocalMediaFile, CancelledError, discoverTools, probeMedia, requireTools, runTool } from '../../src/main/video/ffmpeg'
 import { renderMedia, type RenderRequest } from '../../src/main/video/pipeline'
 import { calculateTimeline } from '../../src/shared/video-timeline'
-import { calculateTimeline as sharedTimeline } from '../../src/shared/video-timeline'
 
 const spawnMock = vi.hoisted(() => vi.fn())
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: spawnMock }))
@@ -224,8 +223,7 @@ describe('strict local FFprobe contract', () => {
 })
 
 describe('render preflight and shared timeline', () => {
-  it('reexports exactly the pure shared timeline, not a divergent implementation', () => {
-    expect(calculateTimeline).toBe(sharedTimeline)
+  it('accounts for crossfade overlap in the preflight fixture', () => {
     const req = request()
     expect(calculateTimeline(req.draft, req.tracks).outputSeconds).toBe(16)
   })
