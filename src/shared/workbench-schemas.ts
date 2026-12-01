@@ -99,9 +99,9 @@ export function newProjectName(existing: string[], date = new Date()): string {
   const base = `${shortDate(date)}-${String(date.getHours()).padStart(2, '0')}${String(date.getMinutes()).padStart(2, '0')}`
   let name = base, index = 2; while (existing.includes(name)) name = `${base}-${index++}`; return name
 }
-export function newAssetName(kind: 'audio' | 'image' | 'video', existing: string[], explicit?: string, remote?: string, date = new Date()): string {
+export function newAssetName(kind: 'audio' | 'image' | 'video', existing: ReadonlySet<string>, explicit?: string, remote?: string, date = new Date()): string {
   const base = explicit?.trim() || remote?.trim()
-  if (base) { let name = base, index = 2; while (existing.includes(name)) name = `${base}-${index++}`; return name }
+  if (base) { let name = base, index = 2; while (existing.has(name)) name = `${base}-${index++}`; return name }
   const prefix = `${{ audio: '音乐', image: '图片', video: '视频' }[kind]}-${shortDate(date)}-`
-  let index = 1; while (existing.includes(prefix + String(index).padStart(2, '0'))) index++; return prefix + String(index).padStart(2, '0')
+  let index = 1; while (existing.has(prefix + String(index).padStart(2, '0'))) index++; return prefix + String(index).padStart(2, '0')
 }

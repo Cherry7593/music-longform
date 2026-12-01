@@ -151,7 +151,7 @@ describe('existing data and original-site recovery', () => {
 
   it('keeps same remote IDs separated across sites, waits through review, resumes after restart and saves all versions without another POST', async () => {
     const root = await temp(), assets = new Map<string, WorkbenchAsset>(), rootId = randomUUID()
-    const store = { managedRootId: async () => rootId, rootDirectory: async () => root, all: async () => [...assets.values()], register: async (input: AssetRegistration) => {
+    const store = { managedRootId: async () => rootId, rootDirectory: async () => root, visibleNames: async () => new Set([...assets.values()].map(asset => asset.name)), register: async (input: AssetRegistration) => {
       const value: WorkbenchAsset = { id: input.id, kind: input.kind, name: input.name, available: true, createdAt: input.createdAt, updatedAt: input.createdAt, origins: [input.origin], usages: [], usedCount: 0, queuedCount: 0, historyUncertain: false }; assets.set(value.id, value); return value
     } } as unknown as AssetStore
     let recovering = false

@@ -227,8 +227,8 @@ export class GenerationQueue {
       try {
         const media = await (this.deps.saveAudio ?? saveGeneratedAudio)({ directory: storage.directory, assetId: output.assetId, url: choice.url,
           ...(binding.provider === 'acestep' ? { connection: connection() } : {}), signal, getFFmpegPath: () => this.deps.db.get('settings', 'current').ffmpegPath })
-        const all = await this.deps.assets.all(), project = this.deps.db.get('generation', request.projectId)
-        const asset = await this.deps.assets.register({ id: output.assetId, kind: 'audio', name: newAssetName('audio', all.map(a => a.name), request.snapshot.title, choice.title), createdAt: request.createdAt,
+        const names = await this.deps.assets.visibleNames(), project = this.deps.db.get('generation', request.projectId)
+        const asset = await this.deps.assets.register({ id: output.assetId, kind: 'audio', name: newAssetName('audio', names, request.snapshot.title, choice.title), createdAt: request.createdAt,
           origin: { type: 'generation', name: project.name, projectId: project.id, entryId: request.entryId, requestId: request.id, provider: binding.provider, model: task.model ?? request.snapshot.model, prompt: request.snapshot.prompt },
           rootId: storage.rootId, fileName: media.fileName, relatedFiles: [`.generated-audio/${output.assetId}/manifest.json`, ...(media.originalFileName ? [media.originalFileName] : [])], metadata: { durationSeconds: media.durationMs / 1000 } })
         await this.deps.db.update('requests', request.id, row => {
@@ -265,8 +265,8 @@ export class GenerationQueue {
       if (!result) throw new AppError('图片原始响应已失效且未保存文件；不能安全重新提交。请在原服务核对或手动导入。')
       fileName = (await (this.deps.saveImage ?? downloadImage)(result.url, storage.directory, output.assetId, undefined, signal)).fileName
     }
-    const all = await this.deps.assets.all(), project = this.deps.db.get('generation', request.projectId)
-    const asset = await this.deps.assets.register({ id: output.assetId, kind: 'image', name: newAssetName('image', all.map(a => a.name), request.snapshot.title), createdAt: request.createdAt,
+    const names = await this.deps.assets.visibleNames(), project = this.deps.db.get('generation', request.projectId)
+    const asset = await this.deps.assets.register({ id: output.assetId, kind: 'image', name: newAssetName('image', names, request.snapshot.title), createdAt: request.createdAt,
       origin: { type: 'generation', name: project.name, projectId: project.id, entryId: request.entryId, requestId: request.id, provider: 'siliconflow', model: current.actualModel ?? request.snapshot.model, prompt: request.snapshot.prompt }, rootId: storage.rootId, fileName })
     await this.change(request.id, { status: 'succeeded', assetIds: [asset.id], outputs: [{ ...output, libraryAssetId: asset.id, status: 'saved' }], error: undefined, recoverable: false, detail: '图片原件已保存并入库' })
     this.imageResponses.delete(request.id)

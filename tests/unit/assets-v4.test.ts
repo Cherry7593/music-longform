@@ -195,7 +195,9 @@ describe('tombstones, leases and safe deletion', () => {
       await native(file); throw new Error('crash after unlink')
     })
     await expect(store.delete(a.id)).rejects.toThrow('删除未完成'); expect((await store.all())[0].deletedAt).toBeTruthy()
+    expect(await store.visibleNames()).toEqual(new Set([a.name]))
     spy.mockRestore(); store = await restart(); expect(await store.all()).toEqual([]); expect((await store.get(a.id)).deletedAt).toBeTruthy()
+    expect(await store.visibleNames()).toEqual(new Set())
     expect(await readdir(managed)).toContain('audio')
   })
   it('cleans generated-audio hardlinks plus receipt, without deleting the root or leaving a resurrection path', async () => {
@@ -248,8 +250,9 @@ describe('tombstones, leases and safe deletion', () => {
 
 describe('alias and publication commit races', () => {
   it('cannot acquire a source lease or delete while an alias is being durably reassigned', async () => {
-    const source = await input(); await rm(join(managed, source.fileName)); await store.register({ ...source, allowMissing: true })
+    const source = await input(); await rm(join(managed, source.fileName)); await store.register({ ...source, allowMissing: true, name: '缺失的素材' })
     const target = await input(); await store.register(target)
+    expect(await store.visibleNames()).toEqual(new Set(['缺失的素材', target.name]))
     let unblock!: () => void; let writing = false; const gate = new Promise<void>(resolve => { unblock = resolve })
     const native = atomic.atomicJson
     const spy = vi.spyOn(atomic, 'atomicJson').mockImplementation(async (file, data, maximum) => {
@@ -260,6 +263,7 @@ describe('alias and publication commit races', () => {
     await vi.waitFor(() => expect(writing).toBe(true))
     expect(() => store.pin([source.id], 'racing job')).toThrow('别名'); await expect(store.delete(source.id)).rejects.toThrow('预约')
     unblock(); await pending; spy.mockRestore()
+    expect(await store.visibleNames()).toEqual(new Set([target.name]))
     const release = store.pin([source.id], 'queued'); await expect(store.delete(target.id)).rejects.toThrow('预约'); release()
     store = await restart(); expect((await store.get(source.id)).id).toBe(target.id)
   })
@@ -402,7 +406,11 @@ describe('usage history snapshot views', () => {
     expect(spy.mock.calls.length).toBeLessThanOrEqual(references + ids.length + 1)
     expect(listed.every(asset => asset.usedCount === 1 && asset.historyUncertain && asset.usages.length === 2)).toBe(true)
     expect(listed.find(asset => asset.id === ids[0])!.queuedCount).toBe(2)
-    spy.mockClear(); await store.get(ids[3]); expect(spy.mock.calls.length).toBeLessThanOrEqual(references + 1)
+    spy.mockClear()
+    const expectedNames = new Set((await store.all()).map(asset => asset.name))
+    expect(spy.mock.calls.length).toBe(references)
+    spy.mockClear(); expect(await store.visibleNames()).toEqual(expectedNames); expect(spy).not.toHaveBeenCalled()
+    await store.get(ids[3]); expect(spy.mock.calls.length).toBeLessThanOrEqual(references + 1)
   })
   it.runIf(!!process.env.ASSETS_V2_BENCH)('benchmarks restart with orphans and all()/get() at scale', async () => {
     const [assets, ledgers] = (process.env.ASSETS_V2_BENCH ?? '').split(',').map(Number); const ids = Array.from({ length: assets }, () => randomUUID())

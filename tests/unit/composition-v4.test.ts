@@ -49,7 +49,7 @@ async function fixture(concurrency = 2) {
   const store = {
     managedRootId: async () => rootId, rootDirectory: async () => root,
     get: async (id: string) => { const value = values.get(id); if (!value) throw new Error('Unknown fixture asset'); return structuredClone(value) },
-    all: async () => [...values.values()], register,
+    all: async () => [...values.values()], visibleNames: async () => new Set([...values.values()].map(asset => asset.name)), register,
     verify: async (id: string) => ({ asset: structuredClone(values.get(id)!), path: path.join(root, id) }),
     pin: (ids: string[], owner: string) => { pins.set(owner, new Set(ids)); return () => { pins.delete(owner) } },
     recordUsage: async (usage: UsageRecord) => { usages.set(usage.id, structuredClone(usage)) },
@@ -106,6 +106,24 @@ describe('V4 composition execution, publication and recovery', () => {
     expect(db.get('executions', a.id).jobs[0].status).toBe('cancelled')
     expect(db.get('executions', b.id).state).toBe('completed')
     expect(f.usages.size).toBe(1); expect(f.pins.size).toBe(0); expect(f.errors).toEqual([])
+  })
+
+  it('reserves distinct video names when both publishers read the same library snapshot', async () => {
+    const f = await fixture(), batch = await f.start(2)
+    const all = vi.spyOn(f.store, 'all')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const snapshots = vi.spyOn(f.store, 'visibleNames').mockImplementation(async () => {
+      await gate; return new Set(['视频-1005-01'])
+    })
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(2026, 9, 5))
+    try {
+      for (const job of batch.jobs) (await f.entered(job.id)).finish()
+      await vi.waitFor(() => expect(snapshots).toHaveBeenCalledTimes(2)); release()
+      await queue.idle()
+      expect(all).not.toHaveBeenCalled()
+      expect(f.register.mock.calls.map(([asset]) => asset.name).sort()).toEqual(['视频-1005-02', '视频-1005-03'])
+    } finally { release(); vi.useRealTimers() }
   })
 
   it('isolates ordinary failures, retains redacted diagnostic history, and retries only unfinished jobs', async () => {

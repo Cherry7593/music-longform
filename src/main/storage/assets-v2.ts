@@ -218,11 +218,21 @@ export class AssetStore {
     return clone({ ...record.asset, usages, usedCount: usages.filter(usage => !usage.uncertain).length,
       historyUncertain: usages.some(usage => usage.uncertain), queuedCount })
   }
+  private visibleRecords(): AssetRecord[] {
+    return this.canonicalRecords().filter(record => record.deletion?.state !== 'done')
+  }
+  /** Caller-owned naming snapshot, without usage history or sorted asset views. */
+  async visibleNames(): Promise<Set<string>> {
+    this.ready()
+    const names = new Set<string>()
+    for (const record of this.visibleRecords()) names.add(record.asset.name)
+    return names
+  }
   async all(queuedIds: string[] = []): Promise<WorkbenchAsset[]> {
     this.ready(); z.array(uuid).max(100000).parse(queuedIds)
     const history = this.historyIndex(); const queued = new Map<string, number>()
     for (const assetId of queuedIds) { const id = this.canonical(assetId); queued.set(id, (queued.get(id) ?? 0) + 1) }
-    return this.canonicalRecords().filter(record => record.deletion?.state !== 'done')
+    return this.visibleRecords()
       .map(record => this.view(record, history.get(record.asset.id) ?? [], queued.get(record.asset.id) ?? 0))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   }

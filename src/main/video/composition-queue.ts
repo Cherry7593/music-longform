@@ -180,8 +180,9 @@ export class CompositionQueue {
       enter('publish')
       await this.mutateJob(task, current => { current.status = 'publishing'; current.detail = '安全发布、登记视频资产与使用关系'; current.progress = 99 })
       const fingerprint = await hashMedia(output.filePath), project = this.project(batch.projectId)
-      const assetNames = (await this.deps.assets.all()).map(asset => asset.name)
-      const name = newAssetName('video', [...assetNames, ...this.names]); this.names.add(name)
+      const assetNames = await this.deps.assets.visibleNames()
+      for (const reserved of this.names) assetNames.add(reserved)
+      const name = newAssetName('video', assetNames); this.names.add(name)
       await this.deps.publications.prepare({ version: 2, id: job.id, batchId: batch.id, projectId: batch.projectId, state: 'prepared', assetId: job.id, rootId,
         fileName: `videos/${job.id}.mp4`, name, projectName: project.name, finishedAt: now(), durationSeconds: output.durationSeconds, assetIds: [...job.group.audioIds, job.group.imageId], ...fingerprint })
       if (controller.signal.aborted) throw new CancelledError()

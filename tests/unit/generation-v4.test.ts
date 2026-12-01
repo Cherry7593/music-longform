@@ -34,7 +34,7 @@ async function fixture() {
     const asset: WorkbenchAsset = { id: input.id, kind: input.kind, name: input.name, createdAt: input.createdAt, updatedAt: input.createdAt, available: true, origins: [input.origin], usages: [], usedCount: 0, queuedCount: 0, historyUncertain: false }
     assets.set(asset.id, asset); return asset
   })
-  const assetStore = { managedRootId: async () => rootId, rootDirectory: async () => root, all: async () => [...assets.values()], register } as unknown as AssetStore
+  const assetStore = { managedRootId: async () => rootId, rootDirectory: async () => root, visibleNames: async () => new Set([...assets.values()].map(asset => asset.name)), register } as unknown as AssetStore
   const saveAudio = vi.fn(async ({ assetId }: { assetId: string }) => ({ fileName: `audio/${assetId}.wav`, durationMs: 10000 }))
   const saveImage = vi.fn(async (_url: string, _directory: string, assetId: string) => ({ fileName: `images/${assetId}.png`, width: 1664, height: 928, format: 'png' as const }))
   const errors: string[] = []
@@ -63,6 +63,7 @@ describe('entry-based confirmed serial request queue', () => {
     expect([...f.created.values()].every(draft => draft.count === 1)).toBe(true)
     const requests = db.list('requests')
     expect(requests.every(request => request.status === 'succeeded' && request.outputs?.length === 2 && request.assetIds.length === 2)).toBe(true)
+    expect([...f.assets.values()].map(asset => asset.name)).toEqual(['远端-0', '远端-1', '远端-0-2', '远端-1-2', '远端-0-3', '远端-1-3'])
     expect([...f.assets.values()].filter(asset => asset.origins[0].projectId === a.id)).toHaveLength(4)
     expect([...f.assets.values()].filter(asset => asset.origins[0].projectId === b.id)).toHaveLength(2)
     await queue.submit(s); await queue.recover(); await queue.idle(); expect(f.create).toHaveBeenCalledTimes(3)
