@@ -201,13 +201,12 @@ export class AssetStore {
     })
   }
   /** One pass per all() snapshot, local to that call (never cached, so nothing to invalidate). Per-asset lists keep ledger order. */
-  private historyIndex(): Map<string, HistoryEntry[]> {
-    const index = new Map<string, HistoryEntry[]>()
+  private historyIndex(records: AssetRecord[]): Map<string, HistoryEntry[]> {
+    const index = new Map<string, HistoryEntry[]>(records.map(record => [record.asset.id, []]))
     for (const usage of this.usages.values()) {
       const certain = new Set(usage.assetIds.map(assetId => this.canonical(assetId)))
       for (const id of new Set([...certain, ...usage.uncertainAssetIds.map(assetId => this.canonical(assetId))])) {
-        const entries = index.get(id)
-        if (entries) entries.push(historyEntry(usage, certain.has(id))); else index.set(id, [historyEntry(usage, certain.has(id))])
+        index.get(id)?.push(historyEntry(usage, certain.has(id)))
       }
     }
     return index
@@ -230,10 +229,11 @@ export class AssetStore {
   }
   async all(queuedIds: string[] = []): Promise<WorkbenchAsset[]> {
     this.ready(); z.array(uuid).max(100000).parse(queuedIds)
-    const history = this.historyIndex(); const queued = new Map<string, number>()
-    for (const assetId of queuedIds) { const id = this.canonical(assetId); queued.set(id, (queued.get(id) ?? 0) + 1) }
-    return this.visibleRecords()
-      .map(record => this.view(record, history.get(record.asset.id) ?? [], queued.get(record.asset.id) ?? 0))
+    const records = this.visibleRecords()
+    if (!records.length) return [] // Tombstones and orphan usage may outlive the entire visible library.
+    const history = this.historyIndex(records); const queued = new Map<string, number>()
+    for (const assetId of queuedIds) { const id = this.canonical(assetId); if (history.has(id)) queued.set(id, (queued.get(id) ?? 0) + 1) }
+    return records.map(record => this.view(record, history.get(record.asset.id)!, queued.get(record.asset.id) ?? 0))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   }
   async get(id: string): Promise<WorkbenchAsset> { this.ready(); return this.view(this.record(id)) }

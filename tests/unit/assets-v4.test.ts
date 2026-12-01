@@ -412,15 +412,32 @@ describe('usage history snapshot views', () => {
     spy.mockClear(); expect(await store.visibleNames()).toEqual(expectedNames); expect(spy).not.toHaveBeenCalled()
     await store.get(ids[3]); expect(spy.mock.calls.length).toBeLessThanOrEqual(references + 1)
   })
+  it('does not materialize retained history for an empty visible library', async () => {
+    const id = randomUUID(); await store.recordUsage(usage([id]))
+    const canonical = vi.spyOn(store as unknown as { canonical: (id: string) => string }, 'canonical')
+    expect(await store.all([id])).toEqual([]); expect(canonical).not.toHaveBeenCalled()
+    await expect(store.all(['not-an-id'])).rejects.toThrow()
+  })
   it.runIf(!!process.env.ASSETS_V2_BENCH)('benchmarks restart with orphans and all()/get() at scale', async () => {
-    const [assets, ledgers] = (process.env.ASSETS_V2_BENCH ?? '').split(',').map(Number); const ids = Array.from({ length: assets }, () => randomUUID())
+    const [assets, ledgers] = process.env.ASSETS_V2_BENCH!.split(',').map(Number)
+    if (![assets, ledgers].every(n => Number.isInteger(n) && n >= 1 && n <= 100_000)) throw new Error('ASSETS_V2_BENCH expects assets,ledgers between 1 and 100000')
+    const ids = Array.from({ length: assets }, () => randomUUID())
+    const writeRows = async (count: number, writeRow: (index: number) => Promise<void>) => {
+      for (let offset = 0; offset < count; offset += 32) await Promise.all(Array.from({ length: Math.min(32, count - offset) }, (_, i) => writeRow(offset + i)))
+    }
     const items = join(dataDir, 'assets-v2', 'items')
-    await Promise.all(ids.map(id => writeFile(join(items, `${id}.json`), JSON.stringify({ version: 2, asset: { id, kind: 'audio', name: 'bench', createdAt, updatedAt: createdAt, available: false, origins: [{ type: 'legacy', name: 'bench' }] }, aliases: [], locations: [{ rootId, fileName: `audio/${id}.wav`, ownerId: id, related: [] }], importPaths: [] }))))
+    await writeRows(assets, i => {
+      const id = ids[i]
+      return writeFile(join(items, `${id}.json`), JSON.stringify({ version: 2, asset: { id, kind: 'audio', name: 'bench', createdAt, updatedAt: createdAt, available: false, origins: [{ type: 'legacy', name: 'bench' }] }, aliases: [], locations: [{ rootId, fileName: `audio/${id}.wav`, ownerId: id, related: [] }], importPaths: [] }))
+    })
     await writeFile(join(dataDir, 'assets-v2', 'index.json'), JSON.stringify({ version: 2, ids: ids.slice(0, assets / 2) }))
-    await Promise.all(Array.from({ length: ledgers }, (_, index) => { const ledger = usage([ids[index % assets], ids[(index * 7) % assets]], [ids[(index * 13) % assets]]); return writeFile(join(dataDir, 'assets-v2', 'usage', `${ledger.id}.json`), JSON.stringify(ledger)) }))
+    await writeRows(ledgers, index => {
+      const ledger = usage([ids[index % assets], ids[(index * 7) % assets]], [ids[(index * 13) % assets]])
+      return writeFile(join(dataDir, 'assets-v2', 'usage', `${ledger.id}.json`), JSON.stringify(ledger))
+    })
     let started = performance.now(); store = await restart(); const init = performance.now() - started
     started = performance.now(); const listed = await store.all(ids.slice(0, 1000)); const all = performance.now() - started
-    started = performance.now(); for (const id of ids.slice(0, 100)) await store.get(id); const get = (performance.now() - started) / 100
+    started = performance.now(); for (const id of ids.slice(0, 100)) await store.get(id); const get = (performance.now() - started) / Math.min(100, assets)
     console.log(`ASSETS_V2_BENCH assets=${assets} usages=${ledgers} init=${init.toFixed(1)}ms all=${all.toFixed(1)}ms get=${get.toFixed(2)}ms`)
     expect(listed).toHaveLength(assets)
   }, 600_000)
