@@ -367,3 +367,53 @@ describe('first-use managed root configuration', () => {
     finishRegister(); expect((await registering).id).toBe(a.id)
   })
 })
+
+describe('usage history snapshot views', () => {
+  const later = '2026-10-05T12:00:00.000Z'
+  it('keeps alias/duplicate/certain-over-uncertain semantics, stable equal-time order, deletion and independent clones', async () => {
+    const a = await input(); await store.register(a); const b = await input('audio', wav('b')); await store.register(b)
+    const alias = randomUUID(); await store.alias(alias, a.id)
+    const u1 = { ...usage([alias], [a.id]), name: 'u1' }; const u2 = { ...usage([], [a.id, alias]), name: 'u2' }
+    const u3 = { ...usage([a.id, alias, b.id]), name: 'u3', finishedAt: later }; const u4 = { ...usage([], [b.id]), name: 'u4' }
+    for (const record of [u1, u2, u3, u4]) await store.recordUsage(record)
+    const single = await store.get(alias)
+    expect(single.usages.map(item => [item.id, !!item.uncertain])).toEqual([[u3.id, false], [u1.id, false], [u2.id, true]])
+    expect(single).toMatchObject({ id: a.id, usedCount: 2, historyUncertain: true, queuedCount: 0 })
+    const listed = await store.all([alias, a.id, b.id, alias])
+    const first = listed.find(asset => asset.id === a.id)!; const second = listed.find(asset => asset.id === b.id)!
+    expect(first.queuedCount).toBe(3); expect(second).toMatchObject({ queuedCount: 1, usedCount: 1, historyUncertain: true })
+    expect({ ...first, queuedCount: 0 }).toEqual(single); expect({ ...second, queuedCount: 0 }).toEqual(await store.get(b.id))
+    first.usages[0].name = 'mutated'; first.usages.length = 0; single.usages.length = 0
+    const again = await store.all(); expect(again.find(asset => asset.id === a.id)!.usages).toHaveLength(3)
+    expect(again.find(asset => asset.id === a.id)!.usages[0]).not.toBe((await store.all()).find(asset => asset.id === a.id)!.usages[0])
+    const u5 = { ...usage([b.id]), name: 'u5' }; await store.recordUsage(u5)
+    expect((await store.all()).find(asset => asset.id === b.id)!.usages.map(item => item.id)).toEqual([u3.id, u4.id, u5.id])
+    await store.delete(b.id); expect((await store.all()).map(asset => asset.id)).toEqual([a.id])
+    expect((await store.get(b.id)).usages.map(item => item.id)).toEqual([u3.id, u4.id, u5.id])
+  })
+  it('resolves each usage/queued reference once per all() snapshot instead of once per asset', async () => {
+    const ids: string[] = []
+    for (let index = 0; index < 12; index++) { const next = await input('audio', wav(`many-${index}`)); await store.register(next); ids.push(next.id) }
+    const ledgers = ids.map((id, index) => usage([id], [ids[(index + 1) % ids.length]]))
+    for (const ledger of ledgers) await store.recordUsage(ledger)
+    const references = ledgers.reduce((total, ledger) => total + ledger.assetIds.length + ledger.uncertainAssetIds.length, 0)
+    const spy = vi.spyOn(store as unknown as { canonical: (id: string) => string }, 'canonical')
+    const listed = await store.all([...ids, ids[0]])
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(references + ids.length + 1)
+    expect(listed.every(asset => asset.usedCount === 1 && asset.historyUncertain && asset.usages.length === 2)).toBe(true)
+    expect(listed.find(asset => asset.id === ids[0])!.queuedCount).toBe(2)
+    spy.mockClear(); await store.get(ids[3]); expect(spy.mock.calls.length).toBeLessThanOrEqual(references + 1)
+  })
+  it.runIf(!!process.env.ASSETS_V2_BENCH)('benchmarks restart with orphans and all()/get() at scale', async () => {
+    const [assets, ledgers] = (process.env.ASSETS_V2_BENCH ?? '').split(',').map(Number); const ids = Array.from({ length: assets }, () => randomUUID())
+    const items = join(dataDir, 'assets-v2', 'items')
+    await Promise.all(ids.map(id => writeFile(join(items, `${id}.json`), JSON.stringify({ version: 2, asset: { id, kind: 'audio', name: 'bench', createdAt, updatedAt: createdAt, available: false, origins: [{ type: 'legacy', name: 'bench' }] }, aliases: [], locations: [{ rootId, fileName: `audio/${id}.wav`, ownerId: id, related: [] }], importPaths: [] }))))
+    await writeFile(join(dataDir, 'assets-v2', 'index.json'), JSON.stringify({ version: 2, ids: ids.slice(0, assets / 2) }))
+    await Promise.all(Array.from({ length: ledgers }, (_, index) => { const ledger = usage([ids[index % assets], ids[(index * 7) % assets]], [ids[(index * 13) % assets]]); return writeFile(join(dataDir, 'assets-v2', 'usage', `${ledger.id}.json`), JSON.stringify(ledger)) }))
+    let started = performance.now(); store = await restart(); const init = performance.now() - started
+    started = performance.now(); const listed = await store.all(ids.slice(0, 1000)); const all = performance.now() - started
+    started = performance.now(); for (const id of ids.slice(0, 100)) await store.get(id); const get = (performance.now() - started) / 100
+    console.log(`ASSETS_V2_BENCH assets=${assets} usages=${ledgers} init=${init.toFixed(1)}ms all=${all.toFixed(1)}ms get=${get.toFixed(2)}ms`)
+    expect(listed).toHaveLength(assets)
+  }, 600_000)
+})

@@ -32,6 +32,11 @@ function rootIdFor(directory: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 function unique<T>(values: T[], key: (value: T) => string): T[] { return [...new Map(values.map(value => [key(value), value])).values()] }
+type HistoryEntry = WorkbenchAsset['usages'][number]
+function historyEntry(usage: UsageRecord, certain: boolean): HistoryEntry {
+  const { id, videoId, projectId, name, finishedAt, durationSeconds } = usage
+  return { id, videoId, projectId, name, finishedAt, durationSeconds, ...(!certain ? { uncertain: true } : {}) }
+}
 
 /** Main-process only. No project lookup, legacy scan, renderer paths or cross-process writers. */
 export class AssetStore {
@@ -94,7 +99,8 @@ export class AssetStore {
       })
       if (index?.ids.some(id => !this.records.has(id))) throw new AppError('V2 索引引用的资产详情缺失；保留原索引并停止写入。')
       this.rebuildAliases()
-      const orphans = [...this.records.keys()].filter(id => !index?.ids.includes(id))
+      const indexed = new Set(index?.ids)
+      const orphans = [...this.records.keys()].filter(id => !indexed.has(id))
       if (orphans.length) this.warn(`已从详情优先提交恢复 ${orphans.length} 条资产记录。`)
       await ensureLibraryDirectory(this.options.root)
       this.managedId = await this.registerRootInternal(this.options.root, true)
@@ -186,21 +192,38 @@ export class AssetStore {
     if (record.asset.deletedAt || this.deleting.has(record.asset.id)) throw new AppError('资产已删除或正在删除，不能恢复旧 ID。')
     if (this.aliasChanges.has(record.asset.id)) throw new AppError('资产别名正在提交，请稍后重试。')
   }
-  private view(record: AssetRecord, queuedIds: string[] = []): WorkbenchAsset {
-    const id = record.asset.id
-    const usages = [...this.usages.values()].flatMap(usage => {
+  /** Single-asset scan in ledger order; avoids building a library-wide map for one get/register/verify. */
+  private history(id: string): HistoryEntry[] {
+    return [...this.usages.values()].flatMap(usage => {
       const certain = usage.assetIds.some(assetId => this.canonical(assetId) === id)
       const uncertain = usage.uncertainAssetIds.some(assetId => this.canonical(assetId) === id)
-      if (!certain && !uncertain) return []
-      const { id: usageId, videoId, projectId, name, finishedAt, durationSeconds } = usage
-      return [{ id: usageId, videoId, projectId, name, finishedAt, durationSeconds, ...(!certain ? { uncertain: true } : {}) }]
-    }).sort((a, b) => b.finishedAt.localeCompare(a.finishedAt))
+      return certain || uncertain ? [historyEntry(usage, certain)] : []
+    })
+  }
+  /** One pass per all() snapshot, local to that call (never cached, so nothing to invalidate). Per-asset lists keep ledger order. */
+  private historyIndex(): Map<string, HistoryEntry[]> {
+    const index = new Map<string, HistoryEntry[]>()
+    for (const usage of this.usages.values()) {
+      const certain = new Set(usage.assetIds.map(assetId => this.canonical(assetId)))
+      for (const id of new Set([...certain, ...usage.uncertainAssetIds.map(assetId => this.canonical(assetId))])) {
+        const entries = index.get(id)
+        if (entries) entries.push(historyEntry(usage, certain.has(id))); else index.set(id, [historyEntry(usage, certain.has(id))])
+      }
+    }
+    return index
+  }
+  /** `usages` must be a fresh array owned by this call; it is sorted in place (stable for equal finishedAt). */
+  private view(record: AssetRecord, usages: HistoryEntry[] = this.history(record.asset.id), queuedCount = 0): WorkbenchAsset {
+    usages.sort((a, b) => b.finishedAt.localeCompare(a.finishedAt))
     return clone({ ...record.asset, usages, usedCount: usages.filter(usage => !usage.uncertain).length,
-      historyUncertain: usages.some(usage => usage.uncertain), queuedCount: queuedIds.filter(assetId => this.canonical(assetId) === id).length })
+      historyUncertain: usages.some(usage => usage.uncertain), queuedCount })
   }
   async all(queuedIds: string[] = []): Promise<WorkbenchAsset[]> {
     this.ready(); z.array(uuid).max(100000).parse(queuedIds)
-    return this.canonicalRecords().filter(record => record.deletion?.state !== 'done').map(record => this.view(record, queuedIds))
+    const history = this.historyIndex(); const queued = new Map<string, number>()
+    for (const assetId of queuedIds) { const id = this.canonical(assetId); queued.set(id, (queued.get(id) ?? 0) + 1) }
+    return this.canonicalRecords().filter(record => record.deletion?.state !== 'done')
+      .map(record => this.view(record, history.get(record.asset.id) ?? [], queued.get(record.asset.id) ?? 0))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   }
   async get(id: string): Promise<WorkbenchAsset> { this.ready(); return this.view(this.record(id)) }
