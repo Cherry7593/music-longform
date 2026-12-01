@@ -186,10 +186,13 @@ export async function discoverTools(customPath?: string): Promise<VideoToolsStat
   return { available: false, message }
 }
 
-export async function requireTools(customPath?: string): Promise<VideoTools> {
-  const status = await discoverTools(customPath)
+export function checkedToolPaths(status: VideoToolsStatus): VideoTools {
   if (!status.available || !status.ffmpeg || !status.ffprobe) throw withDiagnostic(new AppError(status.message), { stage: 'tools' })
   return { ffmpeg: status.ffmpeg, ffprobe: status.ffprobe }
+}
+
+export async function requireTools(customPath?: string): Promise<VideoTools> {
+  return checkedToolPaths(await discoverTools(customPath))
 }
 
 export interface ProbeInfo {

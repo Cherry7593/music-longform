@@ -9,7 +9,7 @@ import { PublicationStore } from '../../src/main/storage/publications-v2'
 import type { AssetRegistration, AssetStore } from '../../src/main/storage/assets-v2'
 import { CompositionQueue } from '../../src/main/video/composition-queue'
 import { ResourcePool } from '../../src/main/video/resource-pool'
-import { CancelledError } from '../../src/main/video/ffmpeg'
+import { CancelledError, discoverTools } from '../../src/main/video/ffmpeg'
 import type { renderMedia, RenderRequest } from '../../src/main/video/pipeline'
 import type { ExecutionBatch, UsageRecord, WorkbenchAsset } from '../../src/shared/workbench-types'
 import { initialComposition } from '../../src/shared/workbench-schemas'
@@ -17,7 +17,7 @@ import { WorkbenchService } from '../../src/main/workbench-service'
 
 vi.mock('../../src/main/video/ffmpeg', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/main/video/ffmpeg')>(),
-  discoverTools: vi.fn(async () => ({ available: true, version: 'isolated unit tool fixture' }))
+  discoverTools: vi.fn(async () => ({ available: true, ffmpeg: 'fixture.exe', ffprobe: 'fixture-probe.exe', version: 'isolated unit tool fixture', message: 'ready' }))
 }))
 
 let root: string, db: WorkbenchDB, projects: CompositionProjects, diagnostics: DiagnosticStore, queue: CompositionQueue
@@ -76,7 +76,7 @@ async function fixture(concurrency = 2) {
     request.onStage?.('encode'); request.onProgress?.({ status: 'encoding', progress: 0.2, detail: 'unit controlled render' })
   }))
   const errors: string[] = []
-  queue = new CompositionQueue({ db, assets: store, diagnostics, publications, pool, render, tools: async () => ({ ffmpeg: 'fixture.exe', ffprobe: 'fixture-probe.exe' }), onError: error => errors.push(error) })
+  queue = new CompositionQueue({ db, assets: store, diagnostics, publications, pool, render, onError: error => errors.push(error) })
   async function start(count = 1): Promise<ExecutionBatch> {
     let project = await projects.create()
     project = await projects.update(project.id, project.revision, { draft: { ...initialComposition(), minimumSeconds: 60, audioIds: audioIds.slice(0, count), imageIds: imageIds.slice(0, count) } })
@@ -90,8 +90,12 @@ async function fixture(concurrency = 2) {
 
 describe('V4 composition execution, publication and recovery', () => {
   it('shares the global pool across projects, freezes snapshots, and cancels just one task', async () => {
-    const f = await fixture(), a = await f.start(), b = await f.start()
+    const f = await fixture()
+    vi.mocked(discoverTools).mockClear()
+    const a = await f.start(), b = await f.start()
     const left = await f.entered(a.jobs[0].id), right = await f.entered(b.jobs[0].id)
+    expect(discoverTools).toHaveBeenCalledTimes(2) // Once per attempt, not again to obtain its diagnostic version.
+    expect(left.request.tools).toEqual({ ffmpeg: 'fixture.exe', ffprobe: 'fixture-probe.exe' })
     expect(f.pool.running).toBe(2)
     expect(left.request.performance).toEqual({ encoder: 'cpu', threads: 2 })
     expect(right.request.performance).toEqual({ encoder: 'cpu', threads: 2 })
@@ -150,7 +154,7 @@ describe('V4 composition execution, publication and recovery', () => {
     let saved = db.get('executions', batch.id)
     expect(saved.jobs.map(job => job.status)).toEqual(['failed', 'succeeded'])
     const record = diagnostics.list(first.id)[0]
-    expect(record).toMatchObject({ stage: 'encode', category: 'unknown', encoder: 'unit-fixture', exitCode: 27 })
+    expect(record).toMatchObject({ stage: 'encode', category: 'unknown', encoder: 'unit-fixture', toolVersion: 'isolated unit tool fixture', exitCode: 27 })
     expect(JSON.stringify(record)).not.toMatch(/never-persist-this|fixture.invalid|key=secret/)
     expect(f.usages.size).toBe(1)
     f.gates.delete(first.id); await queue.continue(batch.id)

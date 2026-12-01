@@ -10,7 +10,7 @@ import { batchDraft, planGroups, validateGroups } from '../../shared/batch-plann
 import { RENDER_ACTIVE, RENDER_RESERVED, type ExecutionBatch, type RenderJob, type WorkbenchAsset } from '../../shared/workbench-types'
 import { newAssetName } from '../../shared/workbench-schemas'
 import { renderMedia, type RenderProgress } from './pipeline'
-import { discoverTools, requireTools, CancelledError, type VideoTools } from './ffmpeg'
+import { discoverTools, checkedToolPaths, CancelledError } from './ffmpeg'
 import { ResourcePool, type ResourceLease } from './resource-pool'
 import { cleanupWork, workDirectory, commitMedia } from './workfiles'
 import { hashMedia } from '../storage/managed'
@@ -19,7 +19,7 @@ import { AppError, safeError } from '../providers/http'
 const now = () => new Date().toISOString()
 interface Dependencies {
   db: WorkbenchDB; assets: AssetStore; diagnostics: DiagnosticStore; publications: PublicationStore; pool: ResourcePool
-  render?: typeof renderMedia; tools?: () => Promise<VideoTools>; onError?: (message: string) => void
+  render?: typeof renderMedia; onError?: (message: string) => void
 }
 interface Scheduled { batchId: string; jobId: string; controller: AbortController; done: Promise<void>; started: boolean; reason?: 'pause' | 'cancel' | 'shutdown' }
 export class CompositionQueue {
@@ -157,8 +157,9 @@ export class CompositionQueue {
       task.started = true; startedAt = performance.now(); stageAt = startedAt
       await writes
       await this.mutateJob(task, current => { current.attempts.push({ id: attemptId, startedAt: now() }); current.startedAt = now(); current.status = 'analyzing'; current.error = undefined; current.progress = undefined; current.detail = '检查工具与素材' })
-      const tools = this.deps.tools ? await this.deps.tools() : await requireTools(this.deps.db.get('settings', 'current').ffmpegPath)
-      toolVersion = (await discoverTools(tools.ffmpeg)).version
+      const status = await discoverTools(this.deps.db.get('settings', 'current').ffmpegPath)
+      const tools = checkedToolPaths(status)
+      toolVersion = status.version
       enter('probe')
       const tracks = []
       for (const id of job.group.audioIds) { if (controller.signal.aborted) throw new CancelledError(); assetId = id; assetName = snapshotMap.get(id)!.name; const media = await this.verify(snapshotMap.get(id)!); tracks.push({ id, path: media.path, durationSeconds: media.asset.durationSeconds! }) }
