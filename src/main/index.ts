@@ -14,6 +14,7 @@ import { WorkbenchDB } from './storage/workbench-db'
 import { AssetStore } from './storage/assets-v2'
 import { inspectV4Migration, migrateV4 } from './storage/migration-v4'
 import { WorkbenchService } from './workbench-service'
+import { workbenchChangedChannel } from '../shared/workbench-ipc'
 import { registerWorkbenchIPC } from './workbench-ipc'
 
 const legacyDefault = app.getPath('userData')
@@ -82,7 +83,7 @@ void app.whenReady().then(async () => {
   let notification: ReturnType<typeof setTimeout> | undefined
   service.onChanged = () => {
     if (notification) return
-    notification = setTimeout(() => { notification = undefined; if (window && !window.isDestroyed()) window.webContents.send('canvas:workbench:changed') }, 100)
+    notification = setTimeout(() => { notification = undefined; if (window && !window.isDestroyed()) window.webContents.send(workbenchChangedChannel) }, 100)
   }
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())

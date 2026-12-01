@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { idSchema, providerSchema } from '../shared/schemas'
 import { alternativesSchema, apiInputSchema, compositionDraftSchema, entryDraftSchema, generationSelectionSchema, nameSchema, promptImportIdentitySchema, promptImportInputSchema, settingsUpdateSchema } from '../shared/workbench-schemas'
 import { batchGroupInputSchema } from '../shared/batch-schemas'
+import { workbenchChannel, type WorkbenchMethod } from '../shared/workbench-ipc'
 import type { WorkbenchAPI } from '../shared/workbench-types'
 import { AppError, safeError } from './providers/http'
 import type { WorkbenchService } from './workbench-service'
@@ -14,10 +15,14 @@ import { discoverTools } from './video/ffmpeg'
 import { probeEncoder, toolIdentity } from './video/encoders'
 import { promptTemplate } from './prompt-templates'
 
+type Args<K extends WorkbenchMethod> = Parameters<WorkbenchAPI[K]>
+type Value<K extends WorkbenchMethod> = Awaited<ReturnType<WorkbenchAPI[K]>>
+
 /** Explicit method whitelist and per-operation schemas; no arbitrary IPC or filesystem capability. */
 export function registerWorkbenchIPC(window: BrowserWindow, rendererURL: string, service: WorkbenchService): void {
-  function handle<A extends unknown[]>(method: Exclude<keyof WorkbenchAPI, 'onChanged'>, schema: z.ZodType<A>, action: (...args: A) => unknown, mutation = false) {
-    ipcMain.handle(`canvas:workbench:${method}`, async (event, ...input: unknown[]) => {
+  function handle<K extends WorkbenchMethod>(method: K, schema: z.ZodType<Args<NoInfer<K>>>,
+    action: (...args: Args<NoInfer<K>>) => Value<NoInfer<K>> | Promise<Value<NoInfer<K>>>, mutation = false) {
+    ipcMain.handle(workbenchChannel(method), async (event, ...input: unknown[]) => {
       try {
         if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url.split('#')[0] !== rendererURL.split('#')[0]) throw new AppError('拒绝来自非应用页面的操作')
         const args = schema.parse(input)

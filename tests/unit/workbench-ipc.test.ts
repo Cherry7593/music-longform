@@ -1,14 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import type { BrowserWindow } from 'electron'
+import { EventEmitter } from 'node:events'
+import type { WorkbenchAPI } from '../../src/shared/workbench-types'
+import { workbenchArity } from '../../src/shared/workbench-ipc'
+import '../../src/preload/index'
 import { registerWorkbenchIPC } from '../../src/main/workbench-ipc'
 import { initialComposition, initialEntry } from '../../src/shared/workbench-schemas'
 import type { WorkbenchService } from '../../src/main/workbench-service'
 import { readFile, mkdtemp, rm } from 'node:fs/promises'
 import path from 'node:path'
 
+const bridge = vi.hoisted(() => ({ worlds: new Map<string, WorkbenchAPI>(), invoke: vi.fn() }))
+const events = new EventEmitter()
 const mocked = vi.hoisted(() => ({ handlers: new Map<string, (event: unknown, ...args: unknown[]) => Promise<{ ok: boolean; error?: string; value?: unknown }>>(), open: vi.fn(), save: vi.fn(), copy: vi.fn() }))
-vi.mock('electron', () => ({ ipcMain: { handle: (name: string, callback: (event: unknown, ...args: unknown[]) => Promise<{ ok: boolean }>) => mocked.handlers.set(name, callback) }, dialog: { showOpenDialog: mocked.open, showSaveDialog: mocked.save }, shell: { showItemInFolder: vi.fn() }, clipboard: { writeText: mocked.copy } }))
+vi.mock('electron', () => ({
+  contextBridge: { exposeInMainWorld: (name: string, api: WorkbenchAPI) => bridge.worlds.set(name, api) },
+  ipcRenderer: { invoke: bridge.invoke, on: (name: string, fn: () => void) => events.on(name, fn), removeListener: (name: string, fn: () => void) => events.off(name, fn) },
+  ipcMain: { handle: (name: string, callback: (event: unknown, ...args: unknown[]) => Promise<{ ok: boolean }>) => mocked.handlers.set(name, callback) }, dialog: { showOpenDialog: mocked.open, showSaveDialog: mocked.save }, shell: { showItemInFolder: vi.fn() }, clipboard: { writeText: mocked.copy } }))
 beforeEach(() => { mocked.handlers.clear(); vi.clearAllMocks() })
 function fixture() {
   const frame = { url: 'file:///isolated/renderer/index.html' }, contents = { mainFrame: frame }, window = { webContents: contents } as unknown as BrowserWindow
@@ -28,6 +37,42 @@ function fixture() {
   const call = (method: string, ...args: unknown[]) => mocked.handlers.get(`canvas:workbench:${method}`)!(event, ...args)
   return { frame, contents, event, call, service, release, asset, diagnosticId }
 }
+
+describe('actual preload ↔ main contract', () => {
+  const api = bridge.worlds.get('canvas')!
+  it('exposes and registers exactly the allowed methods and forwards their declared slots in order', async () => {
+    fixture()
+    const methods = Object.keys(workbenchArity)
+    expect([...bridge.worlds.keys()]).toEqual(['canvas'])
+    expect(Object.keys(api).sort()).toEqual([...methods, 'onChanged'].sort())
+    expect([...mocked.handlers.keys()].sort()).toEqual(methods.map(name => `canvas:workbench:${name}`).sort())
+    bridge.invoke.mockResolvedValue({ ok: true, value: 42 })
+    for (const [name, slots] of Object.entries(workbenchArity)) {
+      const method = api[name as keyof typeof workbenchArity]
+      for (const input of [[], [0, 1, 2, 3, 4]]) {
+        expect(await Reflect.apply(method, api, input)).toBe(42)
+        expect(bridge.invoke).toHaveBeenLastCalledWith(`canvas:workbench:${name}`, ...Array.from({ length: slots }, (_, i) => input[i]))
+      }
+    }
+  })
+  it('unwraps main results and errors, including the omitted copyId slot', async () => {
+    const f = fixture()
+    bridge.invoke.mockImplementation((channel, ...args) => mocked.handlers.get(channel)!(f.event, ...args))
+    await expect(api.bootstrap()).resolves.toEqual(await f.service.snapshot())
+    await api.addEntry(f.asset, 'audio')
+    expect(f.service.generationProjects.add).toHaveBeenCalledExactlyOnceWith(f.asset, 'audio', undefined)
+    await expect(api.deleteAsset('not-an-id')).rejects.toThrow('参数不符合')
+    expect(f.service.deleteAsset).not.toHaveBeenCalled()
+  })
+  it('only notifies subscribed listeners and never passes Electron event data', () => {
+    const channel = 'canvas:workbench:changed', listener = vi.fn()
+    const off1 = api.onChanged(listener), off2 = api.onChanged(listener)
+    events.emit(channel, { sender: {} }, 'private payload')
+    off1(); off1(); events.emit(channel); off2(); events.emit(channel)
+    expect(listener.mock.calls).toEqual([[], [], []])
+    expect(events.listenerCount(channel)).toBe(0)
+  })
+})
 
 describe('current V4 strict IPC boundary', () => {
   it('registers only the new explicit channels and never a legacy workbench or raw secret/path interface', async () => {
