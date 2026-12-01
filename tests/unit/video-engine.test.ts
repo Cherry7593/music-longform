@@ -223,7 +223,7 @@ describe('strict local FFprobe contract', () => {
 })
 
 describe('render preflight and shared timeline', () => {
-  it('accounts for crossfade overlap in the preflight fixture', () => {
+  it('preserves total duration for the cut-only preflight fixture', () => {
     const req = request()
     expect(calculateTimeline(req.draft, req.tracks).outputSeconds).toBe(16)
   })

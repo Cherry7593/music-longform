@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AssetStore, type AssetRegistration } from '../../src/main/storage/assets-v2'
+import { LIMITS } from '../../src/main/library/assets-v4-schema'
 import * as atomic from '../../src/main/storage/atomic'
 import { requireTools, runTool } from '../../src/main/video/ffmpeg'
 import type { UsageRecord } from '../../src/shared/workbench-types'
@@ -419,8 +420,11 @@ describe('usage history snapshot views', () => {
     await expect(store.all(['not-an-id'])).rejects.toThrow()
   })
   it.runIf(!!process.env.ASSETS_V2_BENCH)('benchmarks restart with orphans and all()/get() at scale', async () => {
-    const [assets, ledgers] = process.env.ASSETS_V2_BENCH!.split(',').map(Number)
-    if (![assets, ledgers].every(n => Number.isInteger(n) && n >= 1 && n <= 100_000)) throw new Error('ASSETS_V2_BENCH expects assets,ledgers between 1 and 100000')
+    const sizes = process.env.ASSETS_V2_BENCH!.split(',').map(Number)
+    const [assets, ledgers] = sizes
+    if (sizes.length !== 2 || !sizes.every(n => Number.isInteger(n) && n > 0) || assets > LIMITS.items || ledgers > LIMITS.usages) {
+      throw new Error(`ASSETS_V2_BENCH expects 1..${LIMITS.items} assets,1..${LIMITS.usages} ledgers`)
+    }
     const ids = Array.from({ length: assets }, () => randomUUID())
     const writeRows = async (count: number, writeRow: (index: number) => Promise<void>) => {
       for (let offset = 0; offset < count; offset += 32) await Promise.all(Array.from({ length: Math.min(32, count - offset) }, (_, i) => writeRow(offset + i)))

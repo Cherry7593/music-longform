@@ -22,10 +22,11 @@ function dependencies(file: string, source: string): string[] {
     if ((from === 'shared' || from === 'renderer') && (isBuiltin(spec) || spec === 'electron' || spec.startsWith('electron/'))) throw new Error(`${file} → ${spec}`)
     if (!spec.startsWith('.')) continue
     const resolved = ts.resolveModuleName(spec, file, { moduleResolution: ts.ModuleResolutionKind.Bundler }, ts.sys).resolvedModule
-    if (!resolved) continue // Non-TS resources such as CSS and the built-in Markdown templates.
-    const target = path.resolve(resolved.resolvedFileName)
+    const target = resolved ? path.resolve(resolved.resolvedFileName) : path.resolve(path.dirname(file), spec)
+    // Only the main process embeds the two documented UTF-8 templates from outside src.
+    if (!resolved && from === 'main' && path.dirname(target) === path.resolve('docs/templates') && fileName.endsWith('.md?raw')) continue
     if (layer(target) !== from && layer(target) !== 'shared') throw new Error(`Layer violation: ${file} → ${target}`)
-    deps.push(target)
+    if (resolved) deps.push(target) // Non-TS assets are leaves, not TypeScript graph nodes.
   }
   return deps
 }
@@ -33,6 +34,7 @@ function dependencies(file: string, source: string): string[] {
 it('does not let Vite resource queries or implicit glob imports hide a layer crossing', () => {
   const file = path.join(root, 'renderer', 'App.tsx')
   expect(() => dependencies(file, "import text from '../main/workbench-ipc.ts?raw'")).toThrow('Layer violation')
+  expect(() => dependencies(path.join(root, 'shared', 'types.ts'), "import text from '../renderer/DESIGN.md?raw'")).toThrow('Layer violation')
   expect(() => dependencies(file, "import.meta.glob('../main/*.ts')")).toThrow('import.meta.glob')
 })
 
