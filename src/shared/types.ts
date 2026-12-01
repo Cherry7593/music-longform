@@ -1,5 +1,4 @@
-import type { LibraryAPI } from './library-types'
-import type { MusicDraft, MusicMode, MusicProviderId, MusicBinding, MusicOutput, AceStepSettings, AceStepConfiguration, AceStepStatus } from './music-types'
+import type { MusicDraft, MusicMode, MusicProviderId, MusicBinding, MusicOutput, AceStepSettings } from './music-types'
 export type { MusicDraft, MusicMode, MusicProviderId } from './music-types'
 export type Provider = MusicProviderId | 'siliconflow'
 export interface ImageDraft {
@@ -117,49 +116,9 @@ export interface PublicSettings extends Settings {
 }
 export type ProjectPatch = Partial<Pick<Project, 'name' | 'music' | 'image' | 'video'>>
 export type SettingsPatch = Partial<Pick<Settings, 'projectRoot' | 'musicDefaults' | 'imageDefaults' | 'lastProjectId'>>
-export interface Bootstrap {
-  projects: ProjectSummary[]
-  project: Project | null
-  settings: PublicSettings
-  testMode: boolean
-  warnings: string[]
-}
 export interface CredentialCheck {
   message: string
   balanceCents?: number
-}
-export interface CanvasAPI extends LibraryAPI {
-  bootstrap(): Promise<Bootstrap>
-  listProjects(): Promise<ProjectSummary[]>
-  createProject(): Promise<Project>
-  getProject(id: string): Promise<Project>
-  updateProject(id: string, patch: ProjectPatch): Promise<Project>
-  getSettings(): Promise<PublicSettings>
-  updateSettings(patch: SettingsPatch): Promise<PublicSettings>
-  chooseDirectory(): Promise<string | null>
-  setKey(provider: Provider, key: string): Promise<PublicSettings>
-  clearKey(provider: Provider): Promise<PublicSettings>
-  checkKey(provider: Provider): Promise<CredentialCheck>
-  configureAceStep(value: AceStepConfiguration): Promise<PublicSettings>
-  getAceStepModels(): Promise<AceStepStatus>
-  startMusic(projectId: string): Promise<Project>
-  stopMusic(projectId: string, batchId: string): Promise<Project>
-  continueMusic(projectId: string, batchId: string): Promise<Project>
-  retryMusicJob(projectId: string, jobId: string): Promise<Project>
-  startImage(projectId: string): Promise<Project>
-  keepAudio(projectId: string, assetId: string, kept: boolean): Promise<Project>
-  selectImage(projectId: string, assetId: string): Promise<Project>
-  openProjectDirectory(projectId: string): Promise<void>
-  exportAsset(projectId: string, kind: AssetKind, assetId: string): Promise<string | null>
-  revealAsset(projectId: string, kind: AssetKind, assetId: string): Promise<void>
-  checkVideoTools(): Promise<VideoToolsStatus>
-  chooseFFmpeg(): Promise<PublicSettings | null>
-  resetFFmpeg(): Promise<PublicSettings>
-  analyzeVideo(projectId: string): Promise<VideoAnalysis>
-  startVideo(projectId: string): Promise<Project>
-  previewTransition(projectId: string, boundaryIndex: number): Promise<Project>
-  cancelVideo(projectId: string, jobId: string): Promise<Project>
-  onProjectChanged(listener: (project: Project) => void): () => void
 }
 export type IPCResult<T> = { ok: true; value: T } | { ok: false; error: string }
 export interface RemoteChoice { id: string; url: string; duration: number }

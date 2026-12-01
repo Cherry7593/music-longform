@@ -6,7 +6,7 @@ import { videoDraftSchema } from '../../src/shared/schemas'
 import type { VideoDraft, VideoJobStatus, VideoTimeline } from '../../src/shared/types'
 import { AppError } from '../../src/main/providers/http'
 import { assertLocalMediaFile, CancelledError, probeMedia, runTool, type VideoTools } from '../../src/main/video/ffmpeg'
-import { calculateTimeline } from '../../src/main/video/timeline'
+import { calculateTimeline } from '../../src/shared/video-timeline'
 
 export interface RenderTrack { id: string; path: string; durationSeconds: number }
 export interface RenderProgress { status: VideoJobStatus; progress?: number; detail: string }

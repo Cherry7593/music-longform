@@ -113,25 +113,3 @@ export interface ExportReceipt {
   sha256: string
   bytes: number
 }
-export interface LibraryAPI {
-  getLibrary(): Promise<LibrarySnapshot>
-  refreshLibrary(): Promise<LibrarySnapshot>
-  importLibrary(kind: LibraryKind): Promise<ImportResult>
-  chooseLibraryRoot(): Promise<LibraryConfig | null>
-  exportLibraryAsset(id: string): Promise<string | null>
-  revealLibraryAsset(id: string): Promise<void>
-  getGenerationProject(): Promise<import('./types').Project>
-  planBatch(request: BatchRequest): Promise<BatchPlan>
-  reviseBatchPlan(planId: string, groups: BatchGroupInput[]): Promise<BatchPlan>
-  startBatch(planId: string): Promise<VideoBatch>
-  listVideoBatches(): Promise<VideoBatch[]>
-  pauseVideoBatch(id: string): Promise<VideoBatch>
-  continueVideoBatch(id: string): Promise<VideoBatch>
-  cancelVideoBatch(id: string): Promise<VideoBatch>
-  exportBatchVideo(batchId: string, jobId: string): Promise<string | null>
-  revealBatchVideo(batchId: string, jobId?: string): Promise<void>
-  onLibraryChanged(listener: () => void): () => void
-  onVideoBatchChanged(listener: (batch: VideoBatch) => void): () => void
-}
-export function libraryAssetURL(id: string): string { return `canvas-media://library/${encodeURIComponent(id)}` }
-export function batchVideoURL(batchId: string, jobId: string): string { return `canvas-media://batch/${encodeURIComponent(batchId)}/${encodeURIComponent(jobId)}` }

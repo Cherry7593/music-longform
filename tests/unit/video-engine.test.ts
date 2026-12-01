@@ -8,7 +8,7 @@ import { DEFAULT_VIDEO } from '../../src/shared/schemas'
 import { AppError } from '../../src/main/providers/http'
 import { assertLocalMediaFile, CancelledError, discoverTools, probeMedia, requireTools, runTool } from '../../src/main/video/ffmpeg'
 import { renderMedia, type RenderRequest } from '../../src/main/video/pipeline'
-import { calculateTimeline } from '../../src/main/video/timeline'
+import { calculateTimeline } from '../../src/shared/video-timeline'
 import { calculateTimeline as sharedTimeline } from '../../src/shared/video-timeline'
 
 const spawnMock = vi.hoisted(() => vi.fn())
