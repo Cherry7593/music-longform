@@ -7,7 +7,7 @@ import { GenerationProjects, CompositionProjects } from '../../src/main/storage/
 import { ApiConfigurations } from '../../src/main/storage/api-configurations'
 import { SecretStore } from '../../src/main/storage/secrets'
 import { MusicRegistry } from '../../src/main/providers/music-registry'
-import { initialEntry, initialComposition, newAssetName, submissionIssue } from '../../src/shared/workbench-schemas'
+import { generationProjectSchema, initialEntry, initialComposition, newAssetName, submissionIssue } from '../../src/shared/workbench-schemas'
 import { DiagnosticStore, redactDiagnostic } from '../../src/main/storage/diagnostics'
 import type { GenerationRequest } from '../../src/shared/workbench-types'
 
@@ -62,6 +62,22 @@ describe('V4 independent workspaces and durable transactions', () => {
     const reopened = new WorkbenchDB(root); await reopened.init()
     expect(reopened.get('generation', project.id).name).toBe('恢复后名称')
     await expect(readFile(path.join(db.directory, 'transaction.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+  it('validates each row once and rejects a partly invalid redo without writing any row', async () => {
+    const project = await gen.create(), next = { ...project, name: '新名称' }
+    const parse = vi.spyOn(generationProjectSchema, 'parse')
+    try {
+      await db.put('generation', project.id, next)
+      expect(parse).toHaveBeenCalledTimes(1)
+      next.entryIds.push(randomUUID())
+      expect(db.get('generation', project.id).entryIds).toEqual([])
+    } finally { parse.mockRestore() }
+    const journal = path.join(db.directory, 'transaction.json')
+    const changes = [{ table: 'generation', id: project.id, value: project }, { table: 'generation', id: randomUUID(), value: next }]
+    await writeFile(journal, JSON.stringify({ version: 1, id: randomUUID(), changes }))
+    await expect(new WorkbenchDB(root).init()).rejects.toThrow('标识不一致')
+    expect(JSON.parse(await readFile(path.join(db.directory, 'generation', `${project.id}.json`), 'utf8')).name).toBe('新名称')
+    expect(JSON.parse(await readFile(journal, 'utf8')).changes).toEqual(changes)
   })
   it('does not replace corrupt metadata with an empty project list', async () => {
     await gen.create(); const file = path.join(db.directory, 'generation', 'index.json')

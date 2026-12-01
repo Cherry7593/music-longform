@@ -45,13 +45,16 @@ export class WorkbenchDB {
       return { ...change, value }
     })
   }
-  private async apply(changes: Change[]): Promise<void> {
-    const next = new Map<Table, Map<string, unknown>>([...this.data].map(([table, rows]) => [table, new Map(rows)]))
-    for (const change of this.validate(changes)) {
+  // Both redo and fresh commits validate the complete batch before any row is written.
+  private async applyValidated(changes: Change[]): Promise<void> {
+    const next = new Map(this.data)
+    const touched = new Set(changes.map(change => change.table))
+    for (const table of touched) next.set(table, new Map(this.data.get(table)))
+    for (const change of changes) {
       await atomicJson(this.row(change.table, change.id), change.value, LIMIT)
       next.get(change.table)!.set(change.id, change.value)
     }
-    for (const table of new Set(changes.map(change => change.table))) await atomicJson(this.index(table), { version: 1, ids: [...next.get(table)!.keys()] }, LIMIT)
+    for (const table of touched) await atomicJson(this.index(table), { version: 1, ids: [...next.get(table)!.keys()] }, LIMIT)
     this.data = next
   }
   private async recover(): Promise<void> {
@@ -59,7 +62,7 @@ export class WorkbenchDB {
     try { raw = await readJson(this.transaction, LIMIT) } catch (error) { if (isMissing(error)) return; throw new AppError('工作区提交日志不可读取；原数据保留，请检查磁盘。') }
     const transaction = transactionSchema.safeParse(raw)
     if (!transaction.success) throw new AppError('工作区提交日志损坏，未覆盖原记录。')
-    await this.apply(this.validate(transaction.data.changes))
+    await this.applyValidated(this.validate(transaction.data.changes))
     await unlink(this.transaction)
   }
   async init(): Promise<void> {
@@ -112,7 +115,7 @@ export class WorkbenchDB {
       if (!changes.length) return
       const transaction = transactionSchema.parse({ version: 1, id: randomUUID(), changes })
       await atomicJson(this.transaction, transaction, LIMIT)
-      await this.apply(changes)
+      await this.applyValidated(changes)
       await unlink(this.transaction)
       try { this.onChanged?.() } catch { /* Committed. */ }
     })
@@ -124,17 +127,7 @@ export class WorkbenchDB {
 
   has(table: Table, id: string): boolean { return this.data.get(table)!.has(id) }
   async commit(changes: Change[]): Promise<void> {
-    if (!changes.length) return
-    await this.queue.run(async () => {
-      if (!this.ready) throw new AppError('工作区尚未初始化')
-      await this.recover()
-      const validated = this.validate(changes)
-      const transaction = transactionSchema.parse({ version: 1, id: randomUUID(), changes: validated })
-      await atomicJson(this.transaction, transaction, LIMIT)
-      await this.apply(validated)
-      await unlink(this.transaction)
-      try { this.onChanged?.() } catch { /* Already committed. */ }
-    })
+    if (changes.length) await this.transact(() => changes)
   }
   async put<K extends Table>(table: K, id: string, value: Tables[K]): Promise<void> { await this.commit([{ table, id, value }]) }
 }
