@@ -32,5 +32,22 @@ describe('V4 renderer keyed draft cache', () => {
   it('rejects a response for the wrong ID rather than installing another project draft', async () => { const f = fixture(); await f.store.refresh(); f.api.updateEntry.mockResolvedValueOnce(f.server.entries[1]); f.store.editEntry('A-entry', { model: '', prompt: 'A' }); await expect(f.store.flushEntry('A-entry')).rejects.toThrow('标识不匹配'); expect(f.store.getSnapshot().data?.entries[0].draft.prompt).toBe('A') })
   it('persists composition selections independently by ID and revision', async () => { const f = fixture(); await f.store.refresh(); f.store.editComposition('C', { ...initialComposition(), audioIds: ['only-C'] }); await f.store.selectProject('composition', 'D'); expect(f.server.compositionProjects[0].draft.audioIds).toEqual(['only-C']); expect(f.server.compositionProjects[1].draft.audioIds).toEqual([]); expect(f.store.getSnapshot().generationId).toBe('A'); expect(f.api.updateCompositionProject.mock.calls[0][1]).toBe(0) })
   it('discards an in-flight snapshot invalidated by a dirty notification', async () => { const f = fixture(); await f.store.refresh(); const wait = deferred<WorkbenchSnapshot>(); f.api.bootstrap.mockImplementationOnce(() => wait.promise); const old = structuredClone(f.server); const first = f.store.refresh(); f.server.entries[1].draft.prompt = 'new snapshot'; const second = f.store.refresh(); wait.resolve(old); await Promise.all([first, second]); expect(f.store.getSnapshot().data?.entries[1].draft.prompt).toBe('new snapshot'); expect(f.store.getSnapshot().generationId).toBe('A') })
+  it('reconciles many edited sessions without rescanning the server rows for every ID', async () => {
+    const f = fixture(), count = 200
+    f.server.entries = Array.from({ length: count }, (_, i) => entry(`e${i}`, 'A'))
+    await f.store.refresh()
+    for (const row of f.server.entries) f.store.editEntry(row.id, { ...row.draft, prompt: row.id })
+    const next = structuredClone(f.server); next.entries.pop()
+    let reads = 0
+    for (const row of next.entries) {
+      const id = row.id
+      Object.defineProperty(row, 'id', { get: () => { reads++; return id } })
+    }
+    f.api.bootstrap.mockResolvedValueOnce(next)
+    await f.store.refresh()
+    expect(f.store.getSnapshot().saves[`e${count - 1}`]).toBeUndefined()
+    expect(f.store.getSnapshot().data?.entries.at(-1)?.draft.prompt).toBe(`e${count - 2}`)
+    expect(reads).toBeLessThan(count * 6)
+  })
   it('removes deleted draft caches so subsequent navigation cannot write deleted records', async () => { const f = fixture(); await f.store.refresh(); f.store.editEntry('A-entry', { model: '', prompt: 'delete me' }); f.server.entries = f.server.entries.filter(e => e.id !== 'A-entry'); await f.store.refresh(); await f.store.flush(); expect(f.api.updateEntry).not.toHaveBeenCalled(); expect(f.store.getSnapshot().saves['A-entry']).toBeUndefined() })
 })

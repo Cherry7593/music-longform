@@ -42,6 +42,23 @@ export class WorkspaceStore {
     this.state = { ...this.state, ...patch, data, saves, busy: [...this.locks] }
     this.listeners.forEach(listener => listener())
   }
+  private reconcile<T extends { id: string; revision: number }, S extends { server: T; dirty: boolean; saving?: Promise<void> }>(
+    rows: T[], sessions: Map<string, S>, resetDraft: (session: S, row: T) => void
+  ): void {
+    if (!sessions.size) return
+    const missing = new Set(sessions.keys())
+    for (const row of rows) {
+      const id = row.id, session = sessions.get(id)
+      if (!session) continue
+      missing.delete(id)
+      if (row.revision < session.server.revision) continue
+      session.server = row
+      if (!session.dirty && !session.saving) resetDraft(session, row)
+    }
+    for (const id of missing) if (!sessions.get(id)!.saving) {
+      clearTimeout(this.timers.get(id)); this.timers.delete(id); sessions.delete(id)
+    }
+  }
   refresh = async (): Promise<void> => {
     if (this.fetching) { this.refreshAgain = true; return this.fetching }
     this.fetching = (async () => {
@@ -50,19 +67,8 @@ export class WorkspaceStore {
         const next = await this.api().bootstrap()
         // A notification during an in-flight read invalidates that read, including deletions.
         if (this.refreshAgain) continue
-        for (const entry of next.entries) {
-          const s = this.entries.get(entry.id)
-          if (s && entry.revision >= s.server.revision) {
-            s.server = entry
-            if (!s.dirty && !s.saving) { s.draft = entry.draft; s.alternatives = entry.alternatives }
-          }
-        }
-        for (const [id, session] of this.entries) if (!session.saving && !next.entries.some(e => e.id === id)) { clearTimeout(this.timers.get(id)); this.timers.delete(id); this.entries.delete(id) }
-        for (const [id, session] of this.compositions) if (!session.saving && !next.compositionProjects.some(p => p.id === id)) { clearTimeout(this.timers.get(id)); this.timers.delete(id); this.compositions.delete(id) }
-        for (const project of next.compositionProjects) {
-          const s = this.compositions.get(project.id)
-          if (s && project.revision >= s.server.revision) { s.server = project; if (!s.dirty && !s.saving) s.draft = project.draft }
-        }
+        this.reconcile(next.entries, this.entries, (s, entry) => { s.draft = entry.draft; s.alternatives = entry.alternatives })
+        this.reconcile(next.compositionProjects, this.compositions, (s, project) => { s.draft = project.draft })
         this.raw = next
         const first = !this.state.ready
         const generationId = first ? next.settings.lastGenerationId : this.state.generationId
