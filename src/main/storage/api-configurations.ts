@@ -5,7 +5,7 @@ import { apiInputSchema, apiRecordSchema } from '../../shared/workbench-schemas'
 import { aceStepConfigurationSchema } from '../../shared/music-schemas'
 import { providerKeySchema } from '../../shared/schemas'
 import type { ApiConfiguration, ApiConfigurationInput, DeletionImpact, RequestBinding } from '../../shared/workbench-types'
-import { PROVIDER_NAMES } from '../../shared/workbench-types'
+import { PROVIDER_NAMES, requestProtected } from '../../shared/workbench-types'
 import type { Provider, ImageProvider } from '../../shared/types'
 import type { MusicConnection } from '../../shared/music-types'
 import type { MusicRegistry } from '../providers/music-registry'
@@ -43,9 +43,8 @@ export class ApiConfigurations {
     if (record.deletedAt) throw new AppError('此 API 配置已删除，请重新添加。')
     return record
   }
-  protectedRequests(provider: Provider) {
-    return this.db.list('requests').filter(request => request.binding.provider === provider && (
-      ['pending', 'paused', 'submitting', 'running', 'saving', 'unknown'].includes(request.status) || (request.status === 'failed' && request.recoverable)))
+  private protectedRequests(provider: Provider) {
+    return this.db.list('requests').filter(request => request.binding.provider === provider && requestProtected(request))
   }
   impact(provider: Provider): DeletionImpact {
     this.get(provider)

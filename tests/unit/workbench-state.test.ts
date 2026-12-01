@@ -9,7 +9,7 @@ import { SecretStore } from '../../src/main/storage/secrets'
 import { MusicRegistry } from '../../src/main/providers/music-registry'
 import { generationProjectSchema, initialEntry, initialComposition, newAssetName, submissionIssue } from '../../src/shared/workbench-schemas'
 import { DiagnosticStore, redactDiagnostic } from '../../src/main/storage/diagnostics'
-import type { GenerationRequest } from '../../src/shared/workbench-types'
+import { requestProtected, type GenerationStatus, type GenerationRequest } from '../../src/shared/workbench-types'
 
 let root: string, db: WorkbenchDB, gen: GenerationProjects, comp: CompositionProjects
 beforeEach(async () => {
@@ -111,6 +111,14 @@ describe('explicit API configuration independent from key presence', () => {
     const apis = new ApiConfigurations(db, secrets, registry, { generate: vi.fn(), check }); await apis.init()
     return { secrets, apis, check }
   }
+  it('protects active, paused, unknown and only recoverable failed requests', () => {
+    const expected = { pending: true, submitting: true, running: true, saving: true, paused: true, unknown: true,
+      succeeded: false, cancelled: false, abandoned: false, failed: false } satisfies Record<GenerationStatus, boolean>
+    for (const status of Object.keys(expected) as GenerationStatus[]) {
+      expect(requestProtected({ status })).toBe(expected[status])
+      expect(requestProtected({ status, recoverable: true })).toBe(expected[status] || status === 'failed')
+    }
+  })
   it('starts empty, treats a no-key ACE config as added, and allows a one-character key', async () => {
     const { apis, secrets } = await setup(); expect(apis.list()).toEqual([])
     await apis.save({ provider: 'acestep' })

@@ -1,6 +1,6 @@
 import type { AceStepConfiguration, AceStepSettings, AceStepStatus, MusicBinding, MusicOutput, MusicProviderId } from './music-types'
 import type { Provider, VideoToolsStatus } from './types'
-import type { BatchPlan, BatchGroupInput, BatchOptions } from './library-types'
+import type { BatchPlan, BatchGroupInput, BatchOptions, ImportResult } from './library-types'
 
 export type MediaKind = 'audio' | 'image' | 'video'
 export type GenerationKind = Exclude<MediaKind, 'video'>
@@ -156,7 +156,7 @@ export interface WorkbenchAPI {
   cancelComposition(id: string): Promise<void>
   getAssets(): Promise<WorkbenchAsset[]>
   refreshAssets(): Promise<WorkbenchAsset[]>
-  importAssets(kind: GenerationKind): Promise<{ entries: Array<{ name: string; status: 'imported' | 'duplicate' | 'failed'; assetId?: string; error?: string }>; cancelled: boolean }>
+  importAssets(kind: GenerationKind): Promise<ImportResult>
   renameAsset(id: string, name: string): Promise<void>
   assetImpact(id: string): Promise<DeletionImpact>
   deleteAsset(id: string): Promise<void>
@@ -174,7 +174,9 @@ export interface WorkbenchAPI {
 export const mediaURL = (id: string): string => `canvas-media://library/${encodeURIComponent(id)}`
 export const PROVIDER_NAMES: Record<Provider, string> = { mureka: 'Mureka 国际站', 'mureka-cn': 'Mureka 国内站', kie: 'Kie.ai', reapi: 'reAPI', sunor: 'Sunor', acestep: 'ACE-Step 本地', siliconflow: '硅基流动' }
 export const GENERATION_ACTIVE: ReadonlySet<GenerationStatus> = new Set(['pending', 'submitting', 'running', 'saving'])
-export const GENERATION_PROTECTED: ReadonlySet<GenerationStatus> = new Set(['pending', 'paused', 'submitting', 'running', 'saving', 'unknown', 'failed'])
+export function requestProtected(request: Pick<GenerationRequest, 'status' | 'recoverable'>): boolean {
+  return GENERATION_ACTIVE.has(request.status) || request.status === 'paused' || request.status === 'unknown' || (request.status === 'failed' && Boolean(request.recoverable))
+}
 export const RENDER_ACTIVE: ReadonlySet<RenderStatus> = new Set(['analyzing', 'processing', 'mixing', 'encoding', 'validating', 'publishing'])
-export const RENDER_RESERVED: ReadonlySet<RenderStatus> = new Set(['pending', 'blocked', 'analyzing', 'processing', 'mixing', 'encoding', 'validating', 'publishing'])
+export const RENDER_RESERVED: ReadonlySet<RenderStatus> = new Set<RenderStatus>(['pending', 'blocked', ...RENDER_ACTIVE])
 export type { MusicProviderId }

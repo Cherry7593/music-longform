@@ -2,12 +2,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { AppError } from '../providers/http'
 import { WorkbenchDB, type Change } from './workbench-db'
 import { alternativesSchema, compositionDraftSchema, entryDraftSchema, initialComposition, initialEntry, nameSchema, newProjectName, promptImportIdentitySchema, promptImportInputSchema } from '../../shared/workbench-schemas'
-import { GENERATION_ACTIVE, RENDER_RESERVED, type CompositionDraft, type CompositionProject, type DeletionImpact, type EntryDraft, type GenerationEntry, type GenerationKind, type GenerationProject, type GenerationRequest, type PromptImportIdentity, type PromptImportInput, type PromptImportResult } from '../../shared/workbench-types'
+import { requestProtected, RENDER_RESERVED, type CompositionDraft, type CompositionProject, type DeletionImpact, type EntryDraft, type GenerationEntry, type GenerationKind, type GenerationProject, type PromptImportIdentity, type PromptImportInput, type PromptImportResult } from '../../shared/workbench-types'
 
 const now = () => new Date().toISOString()
-export function requestProtected(request: GenerationRequest): boolean {
-  return GENERATION_ACTIVE.has(request.status) || request.status === 'paused' || request.status === 'unknown' || (request.status === 'failed' && Boolean(request.recoverable))
-}
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical)
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]))

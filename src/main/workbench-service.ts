@@ -1,13 +1,13 @@
 import path from 'node:path'
 import { atomicJson, SerialQueue } from './storage/atomic'
 import { WorkbenchDB } from './storage/workbench-db'
-import { GenerationProjects, CompositionProjects, requestProtected } from './storage/workbench-projects'
+import { GenerationProjects, CompositionProjects } from './storage/workbench-projects'
 import { ApiConfigurations } from './storage/api-configurations'
 import type { AssetStore } from './storage/assets-v2'
 import type { SecretStore } from './storage/secrets'
 import type { MusicRegistry } from './providers/music-registry'
 import type { ImageProvider } from '../shared/types'
-import type { WorkbenchSettings, WorkbenchSnapshot, DeletionImpact } from '../shared/workbench-types'
+import { requestProtected, RENDER_RESERVED, type WorkbenchSettings, type WorkbenchSnapshot, type DeletionImpact } from '../shared/workbench-types'
 import { settingsUpdateSchema } from '../shared/workbench-schemas'
 import { GenerationQueue } from './generation-jobs'
 import { CompositionQueue } from './video/composition-queue'
@@ -66,12 +66,13 @@ export class WorkbenchService {
   }
   async snapshot(): Promise<WorkbenchSnapshot> {
     const db = this.deps.db, generationProjects = db.list('generation').filter(project => !project.deletedAt), compositionProjects = db.list('composition').filter(project => !project.deletedAt)
-    const visible = new Set(generationProjects.map(project => project.id))
+    const visible = new Set(generationProjects.map(project => project.id)), visibleCompositions = new Set(compositionProjects.map(project => project.id))
+    const executions = db.list('executions')
     return { settings: this.settings(), encryptionAvailable: this.deps.secrets.isAvailable(), apis: this.apis.list(),
       generationProjects: generationProjects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), compositionProjects: compositionProjects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       entries: db.list('entries').filter(entry => !entry.deletedAt && visible.has(entry.projectId)), requests: db.list('requests').filter(request => visible.has(request.projectId)),
-      batches: db.list('executions').filter(batch => compositionProjects.some(project => project.id === batch.projectId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-      assets: await this.deps.assets.all(this.composition.queuedIds()), warnings: [...new Set([...this.warnings, ...this.deps.assets.warnings, ...this.publications.warnings])], testMode: this.deps.testMode }
+      batches: executions.filter(batch => visibleCompositions.has(batch.projectId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      assets: await this.deps.assets.all(this.composition.queuedIds(executions)), warnings: [...new Set([...this.warnings, ...this.deps.assets.warnings, ...this.publications.warnings])], testMode: this.deps.testMode }
   }
   async updateSettings(input: unknown): Promise<WorkbenchSettings> {
     const patch = settingsUpdateSchema.parse(input)
@@ -107,7 +108,7 @@ export class WorkbenchService {
       const awaitingPublication = publication?.state === 'prepared' && await same([publication.assetId])
       if (await same([...job.group.audioIds, job.group.imageId, ...(job.videoAssetId ? [job.videoAssetId] : [])]) || job.id === asset.id || awaitingPublication) {
         if (awaitingPublication) reasons.push('此成片已准备发布，入库或使用对账尚未完成；请先恢复原任务完成对账，不能删除后重新渲染。')
-        if (!['succeeded', 'failed', 'cancelled', 'interrupted'].includes(job.status)) reasons.push('素材被排队或执行的视频任务使用，请先取消相关任务并等待退出。')
+        if (RENDER_RESERVED.has(job.status)) reasons.push('素材被排队或执行的视频任务使用，请先取消相关任务并等待退出。')
         references.push({ id: job.id, kind: '视频执行记录', name: `${batch.name} / ${job.index + 1}` })
       }
     }

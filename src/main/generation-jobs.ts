@@ -6,7 +6,7 @@ import type { AssetStore } from './storage/assets-v2'
 import type { ApiConfigurations } from './storage/api-configurations'
 import type { MusicRegistry } from './providers/music-registry'
 import type { ImageProvider } from '../shared/types'
-import type { GenerationKind, GenerationRequest, GenerationSelection } from '../shared/workbench-types'
+import { GENERATION_ACTIVE, type GenerationKind, type GenerationRequest, type GenerationSelection } from '../shared/workbench-types'
 import type { MusicBinding, ProviderMusicTask } from '../shared/music-types'
 import { generationSelectionSchema, imageInput, musicInput, newAssetName, submissionIssue } from '../shared/workbench-schemas'
 import { AppError, safeError } from './providers/http'
@@ -47,7 +47,7 @@ export class GenerationQueue {
   async recover(): Promise<void> {
     const changes: Change[] = []
     for (const request of this.deps.db.list('requests')) {
-      if (!['pending', 'submitting', 'running', 'saving'].includes(request.status)) continue
+      if (!GENERATION_ACTIVE.has(request.status)) continue
       const prior = request.status
       request.status = request.taskId || prior === 'pending' || prior === 'saving' ? 'paused' : 'unknown'
       request.recoverable = Boolean(request.taskId || request.outputs?.length)

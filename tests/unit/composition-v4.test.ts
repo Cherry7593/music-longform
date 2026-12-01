@@ -47,7 +47,7 @@ async function fixture(concurrency = 2) {
     values.set(input.id, value); return value
   })
   const store = {
-    managedRootId: async () => rootId, rootDirectory: async () => root,
+    warnings: [], managedRootId: async () => rootId, rootDirectory: async () => root,
     get: async (id: string) => { const value = values.get(id); if (!value) throw new Error('Unknown fixture asset'); return structuredClone(value) },
     all: async () => [...values.values()], visibleNames: async () => new Set([...values.values()].map(asset => asset.name)), register,
     verify: async (id: string) => ({ asset: structuredClone(values.get(id)!), path: path.join(root, id) }),
@@ -106,6 +106,22 @@ describe('V4 composition execution, publication and recovery', () => {
     expect(db.get('executions', a.id).jobs[0].status).toBe('cancelled')
     expect(db.get('executions', b.id).state).toBe('completed')
     expect(f.usages.size).toBe(1); expect(f.pins.size).toBe(0); expect(f.errors).toEqual([])
+  })
+
+  it('reads executions once per snapshot, keeping global reservations independent of project visibility', async () => {
+    const f = await fixture(), batch = await f.start()
+    await f.entered(batch.jobs[0].id)
+    // A retained execution can outlive its workspace. Filtering the UI must not filter its reservations.
+    await db.update('composition', batch.projectId, project => { project.deletedAt = new Date().toISOString() })
+    const deps = { dataDir: root, db, assets: f.store, secrets: { isAvailable: () => true }, registry: {}, images: {}, testMode: true }
+    const service = new WorkbenchService(deps as unknown as ConstructorParameters<typeof WorkbenchService>[0])
+    const list = vi.spyOn(db, 'list'), all = vi.spyOn(f.store, 'all')
+    try {
+      const snapshot = await service.snapshot()
+      expect(snapshot.batches).toEqual([])
+      expect(all).toHaveBeenCalledWith([f.audioIds[0], f.imageIds[0]])
+      expect(list.mock.calls.filter(([table]) => table === 'executions')).toHaveLength(1)
+    } finally { list.mockRestore(); all.mockRestore(); await service.shutdown() }
   })
 
   it('reserves distinct video names when both publishers read the same library snapshot', async () => {

@@ -29,10 +29,7 @@ export class CompositionQueue {
   private readonly names = new Set<string>()
   constructor(private readonly deps: Dependencies) { }
   get busy(): boolean { return this.scheduled.size > 0 }
-  isActiveAsset(id: string): boolean {
-    return this.deps.db.list('executions').some(batch => batch.jobs.some(job => RENDER_RESERVED.has(job.status) && (job.id === id || job.group.imageId === id || job.group.audioIds.includes(id))))
-  }
-  queuedIds(): string[] { return this.deps.db.list('executions').flatMap(batch => batch.jobs.filter(job => RENDER_RESERVED.has(job.status)).flatMap(job => [...job.group.audioIds, job.group.imageId])) }
+  queuedIds(batches = this.deps.db.list('executions')): string[] { return batches.flatMap(batch => batch.jobs.filter(job => RENDER_RESERVED.has(job.status)).flatMap(job => [...job.group.audioIds, job.group.imageId])) }
   async idle(): Promise<void> { while (this.scheduled.size) await Promise.allSettled([...this.scheduled.values()].map(value => value.done)) }
   async shutdown(): Promise<void> {
     this.closing = true
