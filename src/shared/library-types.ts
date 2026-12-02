@@ -1,4 +1,8 @@
-import type { VideoDraft, VideoJobStatus } from './types'
+import type { z } from 'zod'
+import type {
+  batchAssetSchema, batchGroupInputSchema, batchGroupSchema, batchJobSchema,
+  batchOptionsSchema, batchPlanSchema, batchRequestSchema, videoBatchSchema
+} from './batch-schemas'
 
 export type LibraryKind = 'audio' | 'image'
 export interface LibraryOrigin {
@@ -43,61 +47,15 @@ export interface LibraryConfig { version: 1; root: string; generationProjectId?:
 export interface LibrarySnapshot { assets: LibraryAsset[]; config: LibraryConfig; warnings: string[] }
 export interface ImportEntry { name: string; status: 'imported' | 'duplicate' | 'failed'; assetId?: string; error?: string }
 export interface ImportResult { entries: ImportEntry[]; cancelled: boolean }
-export interface BatchOptions {
-  minimumSeconds: number
-  transition: VideoDraft['transition']
-  transitionSeconds: number
-  fadeInSeconds: number
-  fadeOutSeconds: number
-  normalize: boolean
-  fit: VideoDraft['fit']
-}
-export interface BatchRequest extends BatchOptions { name: string; audioIds: string[]; imageIds: string[] }
-export interface BatchGroupInput { imageId: string; audioIds: string[] }
-export interface BatchGroup extends BatchGroupInput { durationSeconds: number; issues: string[] }
-export interface BatchAssetSnapshot {
-  id: string
-  kind: LibraryKind
-  name: string
-  sha256: string
-  bytes: number
-  durationSeconds?: number
-}
-export interface BatchPlan {
-  id: string
-  createdAt: string
-  request: BatchRequest
-  assets: BatchAssetSnapshot[]
-  groups: BatchGroup[]
-  issues: string[]
-  reason?: 'invalid' | 'insufficient' | 'search-exhausted'
-}
-export type BatchJobStatus = VideoJobStatus | 'pending'
-export interface BatchVideoJob {
-  id: string
-  index: number
-  group: BatchGroup
-  status: BatchJobStatus
-  progress?: number
-  detail?: string
-  error?: string
-  finishedAt?: string
-  fileName?: string
-  durationSeconds?: number
-}
-export interface VideoBatch {
-  version: 1
-  id: string
-  planId: string
-  name: string
-  createdAt: string
-  updatedAt: string
-  directory: string
-  state: 'running' | 'pausing' | 'paused' | 'completed' | 'cancelled'
-  plan: BatchPlan
-  jobs: BatchVideoJob[]
-  message?: string
-}
+export type BatchOptions = z.output<typeof batchOptionsSchema>
+export type BatchRequest = z.output<typeof batchRequestSchema>
+export type BatchGroupInput = z.output<typeof batchGroupInputSchema>
+export type BatchGroup = z.output<typeof batchGroupSchema>
+export type BatchAssetSnapshot = z.output<typeof batchAssetSchema>
+export type BatchPlan = z.output<typeof batchPlanSchema>
+export type BatchVideoJob = z.output<typeof batchJobSchema>
+export type BatchJobStatus = BatchVideoJob['status']
+export type VideoBatch = z.output<typeof videoBatchSchema>
 export interface ExportReceipt {
   version: 1
   id: string

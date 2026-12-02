@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { ImageDraft, MusicDraft, Provider, VideoDraft } from './types'
+import type { MusicDraft } from './music-types'
 import { localKeySchema, musicDraftSchema } from './music-schemas'
 import { defaultMusicDraft } from './music-capabilities'
 export { musicDraftSchema } from './music-schemas'
@@ -7,7 +7,7 @@ export { INSTRUMENTAL_MODELS, SONG_MODELS, MUSIC_STYLES } from './music-capabili
 export const IMAGE_MODELS = ['Qwen/Qwen-Image'] as const
 export const IMAGE_SIZES = ['1664x928', '1328x1328', '928x1664'] as const
 export const DEFAULT_MUSIC: MusicDraft = defaultMusicDraft()
-export const DEFAULT_IMAGE: ImageDraft = { prompt: '', model: 'Qwen/Qwen-Image', size: '1664x928' }
+export const DEFAULT_IMAGE = { prompt: '', model: 'Qwen/Qwen-Image', size: '1664x928' }
 export const idSchema = z.string().uuid()
 export const providerSchema = z.enum(['mureka', 'mureka-cn', 'siliconflow', 'kie', 'reapi', 'sunor', 'acestep'])
 export const imageDraftSchema = z.object({
@@ -15,7 +15,7 @@ export const imageDraftSchema = z.object({
   model: z.enum(IMAGE_MODELS),
   size: z.enum(IMAGE_SIZES)
 }).strict()
-export const DEFAULT_VIDEO: VideoDraft = {
+export const DEFAULT_VIDEO: z.output<typeof videoDraftSchema> = {
   initialized: false, audioIds: [], durationMode: 'target', targetSeconds: 3600,
   transition: 'crossfade', transitionSeconds: 3, fadeInSeconds: 2, fadeOutSeconds: 2,
   normalize: false, fit: 'contain'
@@ -47,5 +47,5 @@ export const settingsPatchSchema = z.object({
 }).partial().strict()
 export const keySchema = z.string().trim().min(8, '密钥过短').max(4096).regex(/^[\x21-\x7E]+$/, '密钥不能包含空白或非 ASCII 字符')
 /** Domestic Mureka documents an opaque Bearer key, not an eight-character minimum or prefix. */
-export const providerKeySchema = (provider: Provider) => provider === 'acestep' || provider === 'mureka-cn' ? localKeySchema : keySchema
+export const providerKeySchema = (provider: z.output<typeof providerSchema>) => provider === 'acestep' || provider === 'mureka-cn' ? localKeySchema : keySchema
 export const activeMusicStatuses = new Set(['submitting', 'preparing', 'queued', 'running', 'streaming', 'downloading'])

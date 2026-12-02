@@ -1,8 +1,7 @@
 import { z } from 'zod'
 import { idSchema } from './schemas'
-import type { BatchOptions } from './library-types'
 
-export const DEFAULT_BATCH_OPTIONS: BatchOptions = {
+export const DEFAULT_BATCH_OPTIONS: z.output<typeof batchOptionsSchema> = {
   minimumSeconds: 3600, transition: 'crossfade', transitionSeconds: 3,
   fadeInSeconds: 2, fadeOutSeconds: 2, normalize: false, fit: 'contain'
 }

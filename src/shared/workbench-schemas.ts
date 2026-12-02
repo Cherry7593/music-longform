@@ -3,7 +3,6 @@ import { idSchema, imageDraftSchema, providerKeySchema, providerSchema } from '.
 import { aceStepConfigurationSchema, aceStepSettingsSchema, localKeySchema, musicDraftSchema } from './music-schemas'
 import { batchGroupInputSchema, batchOptionsSchema, batchPlanSchema, DEFAULT_BATCH_OPTIONS } from './batch-schemas'
 import { defaultMusicDraft } from './music-capabilities'
-import type { CompositionDraft, EntryDraft, GenerationKind } from './workbench-types'
 import type { MusicDraft, Provider } from './types'
 const localLibraryPath = (value: string): boolean => /^(?:[A-Za-z]:[\\/]|\/[^/])/.test(value) && !/[\x00-\x1f]/.test(value) && !/^[\\/]{2}/.test(value)
 
@@ -70,6 +69,8 @@ export const workbenchSettingsSchema = z.object({ version: z.literal(5), mediaRo
 export const settingsUpdateSchema = workbenchSettingsSchema.pick({ page: true, lastGenerationId: true, lastCompositionId: true, render: true }).partial().strict()
 export const generationSelectionSchema = z.object({ projectId: idSchema, submissionId: idSchema, entries: z.array(z.object({ id: idSchema, revision: z.number().int().nonnegative() }).strict()).min(1).max(500) }).strict()
 
+type GenerationKind = z.output<typeof entrySchema>['kind']
+type EntryDraft = z.output<typeof entryDraftSchema>
 export function initialEntry(kind: GenerationKind, provider?: Provider): EntryDraft {
   if (kind === 'image') return { provider: provider === 'siliconflow' ? provider : undefined, model: 'Qwen/Qwen-Image', prompt: '', size: '1664x928' }
   if (!provider || provider === 'siliconflow') return { model: '', prompt: '', mode: 'song', inputMode: 'description' }
@@ -93,7 +94,7 @@ export function submissionIssue(kind: GenerationKind, draft: EntryDraft): string
   catch (error) { return error instanceof z.ZodError ? error.issues.map(issue => issue.message).slice(0, 3).join('；') : error instanceof Error ? error.message : '生成参数不正确' }
   return undefined
 }
-export const initialComposition = (): CompositionDraft => ({ ...DEFAULT_BATCH_OPTIONS, audioIds: [], imageIds: [] })
+export const initialComposition = (): z.output<typeof compositionDraftSchema> => ({ ...DEFAULT_BATCH_OPTIONS, audioIds: [], imageIds: [] })
 export function shortDate(date = new Date()): string { return `${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}` }
 export function newProjectName(existing: string[], date = new Date()): string {
   const base = `${shortDate(date)}-${String(date.getHours()).padStart(2, '0')}${String(date.getMinutes()).padStart(2, '0')}`

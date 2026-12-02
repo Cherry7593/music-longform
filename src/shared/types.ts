@@ -1,6 +1,8 @@
+import type { z } from 'zod'
+import type { providerSchema, videoDraftSchema } from './schemas'
 import type { MusicDraft, MusicMode, MusicProviderId, MusicBinding, MusicOutput, AceStepSettings } from './music-types'
 export type { MusicDraft, MusicMode, MusicProviderId } from './music-types'
-export type Provider = MusicProviderId | 'siliconflow'
+export type Provider = z.output<typeof providerSchema>
 export interface ImageDraft {
   prompt: string
   model: string
@@ -149,19 +151,7 @@ export function summarize(project: Project): ProjectSummary {
 }
 
 export type AssetKind = 'audio' | 'image' | 'video' | 'preview'
-export interface VideoDraft {
-  initialized: boolean
-  audioIds: string[]
-  imageId?: string
-  durationMode: 'all' | 'target'
-  targetSeconds: number
-  transition: 'cut' | 'fade' | 'crossfade'
-  transitionSeconds: number
-  fadeInSeconds: number
-  fadeOutSeconds: number
-  normalize: boolean
-  fit: 'contain' | 'cover'
-}
+export type VideoDraft = z.output<typeof videoDraftSchema>
 export type VideoJobStatus = 'analyzing' | 'processing' | 'mixing' | 'encoding' | 'validating' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
 export interface VideoJob {
   id: string

@@ -1,52 +1,23 @@
-import type { AceStepConfiguration, AceStepSettings, AceStepStatus, MusicBinding, MusicOutput, MusicProviderId } from './music-types'
+import type { z } from 'zod'
+import type {
+  compositionDraftSchema, compositionProjectSchema, entryDraftSchema, entrySchema,
+  executionBatchSchema, generationProjectSchema, requestSchema, submissionSchema, workbenchSettingsSchema
+} from './workbench-schemas'
+import type { AceStepConfiguration, AceStepSettings, AceStepStatus, MusicProviderId } from './music-types'
 import type { Provider, VideoToolsStatus } from './types'
-import type { BatchPlan, BatchGroupInput, BatchOptions, ImportResult } from './library-types'
+import type { BatchPlan, BatchGroupInput, ImportResult } from './library-types'
 
 export type MediaKind = 'audio' | 'image' | 'video'
 export type GenerationKind = Exclude<MediaKind, 'video'>
-export type PageId = 'generation' | 'composition' | 'library' | 'settings'
+export type PageId = WorkbenchSettings['page']
 /** Editable, bounded, possibly incomplete. Provider-specific validation happens only at submission. */
-export interface EntryDraft {
-  provider?: Provider
-  model: string
-  prompt: string
-  title?: string
-  lyrics?: string
-  mode?: 'song' | 'instrumental'
-  inputMode?: 'description' | 'lyrics'
-  seconds?: number
-  outputFormat?: 'original' | 'mp3'
-  thinking?: boolean
-  language?: string
-  styles?: string[]
-  size?: string
-}
-export interface GenerationProject {
-  version: 1; id: string; name: string; createdAt: string; updatedAt: string
-  page: GenerationKind; entryIds: string[]; deletedAt?: string
-}
-export interface GenerationEntry {
-  version: 1; id: string; projectId: string; kind: GenerationKind; createdAt: string; updatedAt: string
-  revision: number; draft: EntryDraft; alternatives: Partial<Record<Provider, EntryDraft>>
-  requestId?: string; deletedAt?: string
-  promptImport?: { batchId: string; fingerprint: string; index: number; total: number }
-}
-export type GenerationStatus = 'pending' | 'paused' | 'submitting' | 'running' | 'saving' | 'succeeded' | 'failed' | 'unknown' | 'cancelled' | 'abandoned'
-export interface RequestBinding {
-  provider: Provider | 'openai'; adapterVersion: 1
-  local?: MusicBinding['local']
-}
-export interface GenerationRequest {
-  version: 1; id: string; entryId: string; projectId: string; submissionId: string
-  createdAt: string; updatedAt: string; kind: GenerationKind; status: GenerationStatus
-  snapshot: EntryDraft; binding: RequestBinding; taskId?: string; actualModel?: string
-  outputs?: Array<MusicOutput & { libraryAssetId?: string }>; assetIds: string[]; error?: string; detail?: string; recoverable?: boolean; submittedAt?: string
-  legacyImage?: boolean; storageRootId?: string
-}
-export interface GenerationSubmission {
-  version: 1; id: string; projectId: string; createdAt: string
-  entries: Array<{ id: string; revision: number; requestId: string }>
-}
+export type EntryDraft = z.output<typeof entryDraftSchema>
+export type GenerationProject = z.output<typeof generationProjectSchema>
+export type GenerationEntry = z.output<typeof entrySchema>
+export type GenerationRequest = z.output<typeof requestSchema>
+export type GenerationStatus = GenerationRequest['status']
+export type RequestBinding = GenerationRequest['binding']
+export type GenerationSubmission = z.output<typeof submissionSchema>
 export interface ApiConfiguration {
   version: 1; provider: Provider; kind: GenerationKind; createdAt: string; updatedAt: string
   local?: AceStepSettings; hasKey: boolean
@@ -55,11 +26,8 @@ export interface ApiConfiguration {
 export interface ApiConfigurationInput {
   provider: Provider; key?: string; clearKey?: boolean; local?: AceStepConfiguration
 }
-export interface CompositionDraft extends BatchOptions { audioIds: string[]; imageIds: string[]; groups?: BatchGroupInput[] }
-export interface CompositionProject {
-  version: 1; id: string; name: string; createdAt: string; updatedAt: string
-  revision: number; draft: CompositionDraft; batchIds: string[]; deletedAt?: string; migrationNote?: string
-}
+export type CompositionDraft = z.output<typeof compositionDraftSchema>
+export type CompositionProject = z.output<typeof compositionProjectSchema>
 export interface AssetOrigin {
   type: 'import' | 'generation' | 'composition' | 'legacy'
   name: string; projectId?: string; entryId?: string; requestId?: string; batchId?: string
@@ -80,26 +48,12 @@ export interface UsageRecord {
   version: 2; id: string; videoId?: string; projectId?: string; name: string; finishedAt: string; durationSeconds: number
   assetIds: string[]; uncertainAssetIds: string[]
 }
-export type RenderStatus = 'pending' | 'blocked' | 'analyzing' | 'processing' | 'mixing' | 'encoding' | 'validating' | 'publishing' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
-export interface RenderAttempt {
-  id: string; startedAt: string; finishedAt?: string; diagnosticId?: string
-  stages?: Array<{ stage: string; elapsedMs: number }>; elapsedMs?: number; encoder?: string; staticVideo?: boolean
-}
-export interface RenderJob {
-  id: string; index: number; group: BatchGroupInput; status: RenderStatus
-  progress?: number; detail?: string; error?: string; videoAssetId?: string; durationSeconds?: number
-  attempts: RenderAttempt[]; startedAt?: string; finishedAt?: string; queuedAt: string
-}
-export interface ExecutionBatch {
-  version: 2; id: string; projectId: string; planId: string; name: string; createdAt: string; updatedAt: string
-  state: 'running' | 'pausing' | 'paused' | 'completed' | 'partial' | 'cancelled'
-  plan: BatchPlan; jobs: RenderJob[]; message?: string
-}
-export interface RenderSettings { concurrency: number; encoder: 'auto' | 'cpu' | 'nvenc' | 'qsv'; threads: number }
-export interface WorkbenchSettings {
-  version: 5; mediaRoot: string; ffmpegPath?: string; render: RenderSettings
-  lastGenerationId?: string; lastCompositionId?: string; page: PageId
-}
+export type ExecutionBatch = z.output<typeof executionBatchSchema>
+export type RenderJob = ExecutionBatch['jobs'][number]
+export type RenderStatus = RenderJob['status']
+export type RenderAttempt = RenderJob['attempts'][number]
+export type WorkbenchSettings = z.output<typeof workbenchSettingsSchema>
+export type RenderSettings = WorkbenchSettings['render']
 export interface DiagnosticRecord {
   version: 1; id: string; taskId: string; attemptId: string; createdAt: string
   stage: string; category: string; message: string; suggestion: string
