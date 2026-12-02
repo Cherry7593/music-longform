@@ -5,7 +5,8 @@ import path from 'node:path'
 import { z } from 'zod'
 import type { GeneratedAudioResult, MusicConnection } from '../shared/music-types'
 import { openCloudAudio } from './downloads'
-import { assertFingerprint, ensureLibraryDirectory, fingerprintFile, safeLibraryPath, type Fingerprint } from './library/imports'
+import { assertFingerprint, ensureLibraryDirectory, fingerprintFile, pathKey, safeLibraryPath, type Fingerprint } from './library/imports'
+import { decodeMismatch, probeAudio } from './library/media-probe'
 import { AppError } from './providers/http'
 import { atomicJson, isMissing, readJson } from './storage/atomic'
 import { LIBRARY_LIMITS, localLibraryPath } from './storage/library-validation'
@@ -46,6 +47,9 @@ export interface SaveGeneratedAudioOptions {
 
 function identity(info: BigIntStats): Identity { return { dev: String(info.dev), ino: String(info.ino), birth: String(info.birthtimeNs) } }
 function sameIdentity(a: Identity, b: BigIntStats): boolean { return a.dev === String(b.dev) && a.ino === String(b.ino) && a.birth === String(b.birthtimeNs) }
+function sameStamp(a: BigIntStats, b: BigIntStats): boolean {
+  return sameIdentity(identity(a), b) && a.size === b.size && a.mtimeNs === b.mtimeNs
+}
 function checkAbort(signal: AbortSignal): void { if (signal.aborted) throw new AppError('音频保存已取消或超过处理时限；已接收的原始音频保留供恢复。') }
 async function exists(file: string): Promise<boolean> {
   try { await safeLibraryPath(file); return true } catch (error) { if (isMissing(error)) return false; throw error }
@@ -76,7 +80,7 @@ async function publish(source: string, target: string, expected: Digest): Promis
     return
   }
   const published = await safeLibraryPath(target)
-  if (!sameIdentity(identity(fingerprint.identity), published) || published.size !== fingerprint.identity.size || published.mtimeNs !== fingerprint.identity.mtimeNs) {
+  if (!sameStamp(fingerprint.identity, published)) {
     throw new AppError('音频发布期间文件发生变化，已停止保存；文件保留供检查。')
   }
 }
@@ -93,7 +97,7 @@ class Recovery {
       const before = await safeLibraryPath(state.file)
       const parsed = manifestSchema.safeParse(await readJson(state.file, MANIFEST_BYTES))
       const after = await safeLibraryPath(state.file)
-      if (!parsed.success || parsed.data.assetId !== assetId || !sameIdentity(identity(before), after) || before.mtimeNs !== after.mtimeNs || before.size !== after.size) {
+      if (!parsed.success || parsed.data.assetId !== assetId || !sameStamp(before, after)) {
         throw new AppError('音频恢复记录损坏或已被替换；现有文件未改动。')
       }
       const data = parsed.data
@@ -111,8 +115,7 @@ class Recovery {
     if (!sameIdentity(this.owner, await safeLibraryPath(this.work, true))) throw new AppError('音频暂存目录已被替换。')
     manifestSchema.parse(this.data)
     if (this.stamp) {
-      const current = await safeLibraryPath(this.file)
-      if (!sameIdentity(identity(this.stamp), current) || current.mtimeNs !== this.stamp.mtimeNs || current.size !== this.stamp.size) throw new AppError('音频恢复记录已被其他操作修改。')
+      if (!sameStamp(this.stamp, await safeLibraryPath(this.file))) throw new AppError('音频恢复记录已被其他操作修改。')
       await atomicJson(this.file, this.data, MANIFEST_BYTES)
     } else {
       // The first manifest is exclusive too; updates replace only our previously verified manifest.
@@ -229,14 +232,6 @@ function inputArgs(container: Container): string[] {
     '-probesize', '1048576', '-analyzeduration', '10000000', '-max_streams', '8',
     ...(container === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : [])]
 }
-function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
-function duration(value: unknown): number | undefined {
-  if (value === undefined || value === 'N/A') return undefined
-  if (typeof value !== 'string' || !/^\d+(?:\.\d+)?$/.test(value)) throw new Error('duration')
-  const seconds = Number(value)
-  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > MAX_SECONDS) throw new Error('duration')
-  return seconds
-}
 interface Probed { seconds: number; opus: boolean; format: Format }
 /** validateMedia's import policy deliberately remains unchanged. This guarded variant additionally
  * recognizes Opus and threads cancellation through EVERY probe/decode/conversion subprocess.
@@ -247,20 +242,10 @@ async function probe(file: string, fingerprint: Fingerprint, container: Containe
   const result = await runTool(tools.ffprobe, ['-v', 'error', '-max_alloc', '67108864', ...inputArgs(container), '-show_streams', '-show_format', '-of', 'json', file], { signal, timeoutMs: 60000, maxOutputBytes: 512 * 1024 })
   await assertFingerprint(file, fingerprint)
   try {
-    const raw: unknown = JSON.parse(result.stdout)
-    if (!object(raw) || !object(raw.format) || typeof raw.format.format_name !== 'string' || !raw.format.format_name.split(',').includes(container)
-      || !Array.isArray(raw.streams) || !raw.streams.length || raw.streams.length > 8 || !raw.streams.every(object)) throw new Error('container')
-    const streams = raw.streams as Record<string, unknown>[]
-    const audio = streams.filter(stream => stream.codec_type === 'audio')
-    if (audio.length !== 1 || streams.some(stream => stream.codec_type !== 'audio' && !(stream.codec_type === 'video' && object(stream.disposition) && stream.disposition.attached_pic === 1))) throw new Error('streams')
-    const codec = audio[0].codec_name
+    const { audio, seconds } = probeAudio(result.stdout, container)
+    const codec = audio.codec_name
     const opus = (container === 'mov' || container === 'ogg') && codec === 'opus'
     if (typeof codec !== 'string' || !(opus || (container === 'wav' ? /^(?:pcm_|adpcm_)/.test(codec) : codec === (container === 'mov' ? 'aac' : container)))) throw new Error('codec')
-    if (typeof audio[0].channels !== 'number' || !Number.isInteger(audio[0].channels) || audio[0].channels < 1 || audio[0].channels > 64
-      || typeof audio[0].sample_rate !== 'string' || !/^\d+$/.test(audio[0].sample_rate) || Number(audio[0].sample_rate) < 1 || Number(audio[0].sample_rate) > 768000) throw new Error('bounds')
-    const containerSeconds = duration(raw.format.duration)
-    const seconds = duration(audio[0].duration) ?? containerSeconds
-    if (!seconds) throw new Error('no duration')
     return { seconds, opus, format: opus ? 'flac' : container === 'mov' ? 'm4a' : container as Format }
   } catch { throw new AppError('音频容器、编码、音轨或真实时长无效（最长 6 小时），未入库。') }
 }
@@ -282,7 +267,7 @@ async function decode(file: string, fingerprint: Fingerprint, container: Contain
   ], { signal, timeoutMs: DECODE_MS, maxOutputBytes: 64 * 1024, onProgress: value => { decoded = Math.max(decoded, value) } })
   await assertFingerprint(file, fingerprint)
   if (output && !sameIdentity(output.owner, await safeLibraryPath(output.file))) throw new AppError('兼容副本暂存文件已被替换，已停止保存。')
-  if (!(decoded > 0) || decoded > MAX_SECONDS || Math.abs(decoded - seconds) > Math.max(1, seconds * 0.01)) throw new AppError('音频完整解码时长与探测不符或超过 6 小时，未入库。')
+  if (decodeMismatch(decoded, seconds)) throw new AppError('音频完整解码时长与探测不符或超过 6 小时，未入库。')
   return decoded
 }
 
@@ -307,7 +292,7 @@ async function save(options: SaveGeneratedAudioOptions, signal: AbortSignal): Pr
   const compatiblePath = path.join(state.work, 'compatible.flac')
   try {
     // Do not adopt unrelated pre-existing media, including the same ID under another extension.
-    for (const format of ['mp3', 'wav', 'flac', 'm4a'] as const) {
+    for (const format of formatSchema.options) {
       const target = path.join(root, `audio/${options.assetId}.${format}`)
       if (await exists(target) && state.data.ready?.format !== format) throw new AppError('该素材标识已有文件，已拒绝覆盖或重复保存。')
     }
@@ -330,8 +315,8 @@ async function save(options: SaveGeneratedAudioOptions, signal: AbortSignal): Pr
     }
     if (state.data.partial?.name === 'download.part' && state.data.source) {
       await publish(path.join(state.work, 'download.part'), sourcePath, state.data.source)
-      await state.discardPartial()
-    } else if (state.data.partial) await state.discardPartial()
+    }
+    await state.discardPartial()
     if (!state.data.source) await receive(options, state, signal)
     checkAbort(signal)
     let source = sourcePath
@@ -398,12 +383,12 @@ export async function saveGeneratedAudio(options: SaveGeneratedAudioOptions): Pr
   const signal = AbortSignal.any([options.signal, options.connection?.signal].filter((value): value is AbortSignal => !!value))
   if (!localLibraryPath(options.directory)) throw new AppError('音频保存目录必须是安全的本地绝对路径。')
   assertAssetId(options.assetId)
-  const key = `${process.platform === 'win32' ? path.resolve(options.directory).toLowerCase() : path.resolve(options.directory)}|${options.assetId.toLowerCase()}`
+  const key = `${pathKey(options.directory)}|${options.assetId.toLowerCase()}`
   const previous = saves.get(key)
   const pending = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => save(options, signal))
   saves.set(key, pending)
   try { return await pending } catch (error) {
-    if (signal.aborted) checkAbort(signal)
+    checkAbort(signal)
     // Drop FFmpeg diagnostic causes, OS paths, remote response text and signed URLs at this boundary.
     throw new AppError(error instanceof AppError ? error.message : '音频下载、校验或保存失败；已接收的原始文件保留供恢复，请检查连接、工具和存储空间后重试。')
   } finally { if (saves.get(key) === pending) saves.delete(key) }

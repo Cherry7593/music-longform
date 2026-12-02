@@ -8,6 +8,7 @@ import { AppError } from '../providers/http'
 import { isMissing } from '../storage/atomic'
 import { LIBRARY_LIMITS, libraryFileName, localLibraryPath } from '../storage/library-validation'
 import { requireTools, runTool, type VideoTools } from '../video/ffmpeg'
+import { decodeMismatch, probeAudio } from './media-probe'
 
 export interface MediaMetadata { format: 'mp3' | 'wav' | 'flac' | 'm4a' | 'png' | 'jpeg' | 'webp'; durationSeconds?: number; width?: number; height?: number }
 export interface Fingerprint { sha256: string; bytes: number; identity: BigIntStats; header: Buffer; imageBytes?: Buffer }
@@ -16,10 +17,8 @@ export function libraryTools(getPath: () => string | undefined): ToolResolver {
   let pending: Promise<VideoTools> | undefined
   return () => pending ??= requireTools(getPath())
 }
-export function samePath(a: string, b: string): boolean {
-  const normalize = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
-  return normalize(a) === normalize(b)
-}
+export function pathKey(file: string): string { return process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file) }
+export function samePath(a: string, b: string): boolean { return pathKey(a) === pathKey(b) }
 function sameIdentity(a: BigIntStats, b: BigIntStats, content = true): boolean {
   return a.dev === b.dev && a.ino === b.ino && (!content || (a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs))
 }
@@ -116,14 +115,6 @@ function audioFormat(header: Buffer): 'mp3' | 'wav' | 'flac' | 'm4a' {
   if (header.subarray(0, 3).toString('ascii') === 'ID3' || (header.length >= 4 && header[0] === 255 && (header[1] & 0xe0) === 0xe0 && ((header[1] >> 1) & 3) === 1)) return 'mp3'
   throw new AppError('不支持或伪造的音频；仅支持 MP3、WAV、FLAC、AAC 编码的 M4A，不接受播放列表。')
 }
-function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
-function seconds(value: unknown): number | undefined {
-  if (value === undefined || value === 'N/A') return undefined
-  if (typeof value !== 'string' || !/^\d+(?:\.\d+)?$/.test(value)) throw new Error('invalid duration')
-  const result = Number(value)
-  if (!Number.isFinite(result) || result <= 0 || result > LIBRARY_LIMITS.durationSeconds) throw new Error('duration limit')
-  return result
-}
 async function validateAudio(file: string, fingerprint: Fingerprint, resolveTools: ToolResolver): Promise<MediaMetadata> {
   const format = audioFormat(fingerprint.header)
   const tools = await resolveTools()
@@ -132,19 +123,10 @@ async function validateAudio(file: string, fingerprint: Fingerprint, resolveTool
   const result = await runTool(tools.ffprobe, ['-v', 'error', ...input, '-show_streams', '-show_format', '-of', 'json', file], { timeoutMs: 60000, maxOutputBytes: 512 * 1024 })
   let durationSeconds: number
   try {
-    const raw: unknown = JSON.parse(result.stdout)
-    if (!object(raw) || !object(raw.format) || typeof raw.format.format_name !== 'string' || !raw.format.format_name.split(',').includes(format === 'm4a' ? 'mov' : format)
-      || !Array.isArray(raw.streams) || !raw.streams.length || raw.streams.length > 8 || !raw.streams.every(object)) throw new Error('container')
-    const streams = raw.streams as Record<string, unknown>[]
-    const audio = streams.filter(stream => stream.codec_type === 'audio')
-    if (audio.length !== 1 || streams.some(stream => stream.codec_type !== 'audio' && !(stream.codec_type === 'video' && object(stream.disposition) && stream.disposition.attached_pic === 1))) throw new Error('streams')
-    const codec = audio[0].codec_name
+    const { audio, seconds } = probeAudio(result.stdout, format === 'm4a' ? 'mov' : format)
+    const codec = audio.codec_name
     if (typeof codec !== 'string' || codec.length > 100 || !(format === 'wav' ? /^(?:pcm_|adpcm_)/.test(codec) : codec === (format === 'm4a' ? 'aac' : format))) throw new Error('codec')
-    if (typeof audio[0].channels !== 'number' || !Number.isInteger(audio[0].channels) || audio[0].channels < 1 || audio[0].channels > 64
-      || typeof audio[0].sample_rate !== 'string' || !/^\d+$/.test(audio[0].sample_rate) || Number(audio[0].sample_rate) < 1 || Number(audio[0].sample_rate) > 768000) throw new Error('audio bounds')
-    const containerSeconds = seconds(raw.format.duration)
-    durationSeconds = seconds(audio[0].duration) ?? containerSeconds ?? 0
-    if (!durationSeconds) throw new Error('no duration')
+    durationSeconds = seconds
   } catch { throw new AppError('音频容器、编码或真实时长无效（最长 6 小时），未导入。') }
   let decodedSeconds = 0
   await runTool(tools.ffmpeg, [
@@ -152,9 +134,7 @@ async function validateAudio(file: string, fingerprint: Fingerprint, resolveTool
     '-map', '0:a:0', '-vn', '-sn', '-dn', '-t', String(LIBRARY_LIMITS.durationSeconds + 1), '-threads', '2',
     '-progress', 'pipe:1', '-nostats', '-f', 'null', '-'
   ], { timeoutMs: 20 * 60 * 1000, maxOutputBytes: 64 * 1024, onProgress: value => { decodedSeconds = Math.max(decodedSeconds, value) } })
-  if (!(decodedSeconds > 0) || decodedSeconds > LIBRARY_LIMITS.durationSeconds || Math.abs(decodedSeconds - durationSeconds) > Math.max(1, durationSeconds * 0.01)) {
-    throw new AppError('音频完整解码时长与探测不符或超过 6 小时，未导入。')
-  }
+  if (decodeMismatch(decodedSeconds, durationSeconds)) throw new AppError('音频完整解码时长与探测不符或超过 6 小时，未导入。')
   return { format, durationSeconds }
 }
 

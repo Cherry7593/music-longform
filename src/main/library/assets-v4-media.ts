@@ -8,11 +8,12 @@ import { AppError } from '../providers/http'
 import { isMissing } from '../storage/atomic'
 import { localLibraryPath } from '../storage/library-validation'
 import { requireTools, runTool, type VideoTools } from '../video/ffmpeg'
-import { assertFingerprint, fingerprintFile, safeLibraryPath, validateMedia, type Fingerprint } from './imports'
+import { assertFingerprint, fingerprintFile, pathKey, safeLibraryPath, validateMedia, type Fingerprint } from './imports'
+import { audioOutOfBounds, decodeMismatch, object, probeJson } from './media-probe'
 import { LIMITS, type Evidence, type Metadata, type Stamp } from './assets-v4-schema'
 
 export const VALIDATOR = 'assets-v4/1'
-export function pathKey(file: string): string { return process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file) }
+export { pathKey }
 export function stamp(info: BigIntStats, sha256: string): Stamp {
   return { dev: String(info.dev), ino: String(info.ino), birth: String(info.birthtimeNs), size: Number(info.size), mtime: String(info.mtimeNs), ctime: String(info.ctimeNs), links: Number(info.nlink), sha256 }
 }
@@ -70,21 +71,17 @@ export async function readMetadata(file: string, maximum: number): Promise<{ dat
     return { data: JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')) as unknown, bytes }
   } finally { await handle.close() }
 }
-function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
 async function validateVideo(file: string, fingerprint: Fingerprint, tools: VideoTools): Promise<Metadata> {
   if (fingerprint.bytes < 16 || fingerprint.header.toString('ascii', 4, 8) !== 'ftyp' || fingerprint.header.readUInt32BE(0) < 16 || fingerprint.header.readUInt32BE(0) > fingerprint.bytes) throw new AppError('视频不是有效的 MP4 容器。')
   const input = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', 'mov', '-f', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0', '-max_streams', '16']
   const probe = await runTool(tools.ffprobe, ['-v', 'error', ...input, '-show_streams', '-show_format', '-of', 'json', file], { timeoutMs: 60000, maxOutputBytes: 512 * 1024 })
   let metadata: Metadata
   try {
-    const raw: unknown = JSON.parse(probe.stdout)
-    if (!object(raw) || !object(raw.format) || typeof raw.format.format_name !== 'string' || !raw.format.format_name.split(',').includes('mov') || !Array.isArray(raw.streams) || !raw.streams.length || raw.streams.length > 16 || !raw.streams.every(object)) throw new Error('container')
-    const streams = raw.streams as Record<string, unknown>[]
+    const { format, streams } = probeJson(probe.stdout, 'mov', 16)
     const videos = streams.filter(stream => stream.codec_type === 'video' && !(object(stream.disposition) && stream.disposition.attached_pic === 1))
     if (videos.length !== 1 || streams.some(stream => !['audio', 'video', 'subtitle', 'data'].includes(String(stream.codec_type)))) throw new Error('streams')
-    if (streams.some(stream => stream.codec_type === 'audio' && (typeof stream.channels !== 'number' || !Number.isInteger(stream.channels) || stream.channels < 1 || stream.channels > 64
-      || typeof stream.sample_rate !== 'string' || !/^\d+$/.test(stream.sample_rate) || Number(stream.sample_rate) < 1 || Number(stream.sample_rate) > 768000))) throw new Error('audio bounds')
-    const video = videos[0]; const duration = Number(raw.format.duration)
+    if (streams.some(stream => stream.codec_type === 'audio' && audioOutOfBounds(stream))) throw new Error('audio bounds')
+    const video = videos[0]; const duration = Number(format.duration)
     if (typeof video.codec_name !== 'string' || !video.codec_name.length || video.codec_name.length > 100 || video.codec_name === 'unknown'
       || typeof video.width !== 'number' || !Number.isInteger(video.width) || video.width < 1 || video.width > 32768
       || typeof video.height !== 'number' || !Number.isInteger(video.height) || video.height < 1 || video.height > 32768 || video.width * video.height > 268435456
@@ -95,8 +92,7 @@ async function validateVideo(file: string, fingerprint: Fingerprint, tools: Vide
   const result = await runTool(tools.ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-threads', '2', ...input,
     '-i', file, '-map', '0:V:0', '-map', '0:a?', '-sn', '-dn', '-t', String(LIMITS.durationSeconds + 1), '-threads', '2', '-progress', 'pipe:1', '-nostats', '-f', 'null', '-'],
   { timeoutMs: 2 * 60 * 60 * 1000, maxOutputBytes: 64 * 1024, onProgress: seconds => { decoded = Math.max(decoded, seconds) } })
-  if (!(decoded > 0) || decoded > LIMITS.durationSeconds || Math.abs(decoded - metadata.durationSeconds!) > Math.max(1, metadata.durationSeconds! * 0.01)
-    || ![...result.stdout.matchAll(/(?:^|\n)frame=\s*(\d+)/g)].some(match => Number(match[1]) > 0)) throw new AppError('视频完整解码失败或实际时长与探测不符。')
+  if (decodeMismatch(decoded, metadata.durationSeconds!) || ![...result.stdout.matchAll(/(?:^|\n)frame=\s*(\d+)/g)].some(match => Number(match[1]) > 0)) throw new AppError('视频完整解码失败或实际时长与探测不符。')
   return metadata
 }
 

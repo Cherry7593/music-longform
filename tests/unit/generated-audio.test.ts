@@ -51,6 +51,14 @@ describe('generated audio budgets and local storage boundaries', () => {
     expect(await readdir(join(directory, '.generated-audio', options.assetId))).toEqual(['manifest.json'])
   })
 
+  it.each(['0', '1025', '1e2', '101'])('rejects invalid or mismatched Content-Length %s without probing or publishing', async length => {
+    const options = input(randomUUID(), vi.fn<typeof fetch>().mockResolvedValue(new Response(new Uint8Array(wav), { headers: { 'content-length': length } })))
+    await expect(saveGeneratedAudio(options)).rejects.toThrow(length === '101' ? '长度不符' : '大小无效')
+    expect(tool).not.toHaveBeenCalled()
+    expect(await readdir(join(directory, 'audio'))).toEqual([])
+    expect(await readdir(join(directory, '.generated-audio', options.assetId))).toEqual(['manifest.json'])
+  })
+
   it('uses explicit demux/protocol guards and caps probing, decoding, and diagnostic capture', async () => {
     const options = input(); expect((await saveGeneratedAudio(options)).durationMs).toBe(1250)
     expect(tool).toHaveBeenCalledTimes(2)

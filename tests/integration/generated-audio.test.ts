@@ -41,7 +41,11 @@ beforeAll(async () => {
   if (!process.env.PI_SCRATCH_DIR) throw new Error('PI_SCRATCH_DIR is required')
   root = await disk.mkdtemp(join(process.env.PI_SCRATCH_DIR, 'generated-audio-real-'))
   tools = await ffmpeg.requireTools(process.env.FFMPEG_PATH)
-  for (const [name, codec] of [['tone.mp3', 'libmp3lame'], ['tone.wav', 'pcm_s16le'], ['tone.flac', 'flac'], ['tone.m4a', 'aac'], ['opus.mp4', 'libopus'], ['opus.ogg', 'libopus'], ['alac.m4a', 'alac'], ['vorbis.ogg', 'libvorbis']]) await fixture(name, codec)
+  for (const [name, codec] of [['tone.mp3', 'libmp3lame'], ['tone.wav', 'pcm_s16le'], ['tone.flac', 'flac'], ['tone.m4a', 'aac'], ['opus.mp4', 'libopus'], ['opus.ogg', 'libopus'], ['alac.m4a', 'alac']]) await fixture(name, codec)
+  // Some FFmpeg builds ship only the native Vorbis encoder. The rejection contract is about the codec, not its encoder.
+  const { stdout } = await ffmpeg.runTool(tools.ffmpeg, ['-hide_banner', '-encoders'])
+  if (/\blibvorbis\b/.test(stdout)) await fixture('vorbis.ogg', 'libvorbis')
+  else await fixture('vorbis.ogg', 'vorbis', ['-strict', 'experimental'])
   const multi = join(root, 'multiple-audio.mp4')
   await ffmpeg.runTool(tools.ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-n', '-f', 'lavfi', '-i', 'sine=duration=0.4', '-map', '0:a', '-map', '0:a', '-c:a', 'aac', multi])
   fixtures.set('multi.mp4', { file: multi, bytes: await disk.readFile(multi) })

@@ -57,6 +57,10 @@ async function resolvePublic(url: URL): Promise<{ address: string; family: numbe
   return addresses[0]
 }
 
+function mediaHeaders(kind: 'audio' | 'image') {
+  return { Accept: `${kind}/*, application/octet-stream`, 'Accept-Encoding': 'identity' }
+}
+
 /** Connect to the vetted IP, retaining the original TLS server name and Host.
  * This prevents a second DNS lookup (and DNS-rebinding) in the production transport.
  * An injected fetcher is for trusted tests; it is still given only validated URLs.
@@ -67,7 +71,7 @@ async function pinnedFetch(url: URL, address: { address: string; family: number 
     const req = request({
       protocol: 'https:', hostname: address.address, family: address.family, port: 443,
       servername: isIP(host) ? undefined : host, path: `${url.pathname}${url.search}`, method: 'GET',
-      headers: { Host: url.host, Accept: `${kind}/*, application/octet-stream`, 'Accept-Encoding': 'identity' },
+      headers: { Host: url.host, ...mediaHeaders(kind) },
       agent: false, signal
     }, (response) => {
       try {
@@ -76,13 +80,10 @@ async function pinnedFetch(url: URL, address: { address: string; family: number 
           if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
         }
         const status = response.statusCode ?? 502
-        if ([204, 205, 304].includes(status)) {
-          response.resume()
-          resolve(new Response(null, { status, headers }))
-        } else {
-          const body = Readable.toWeb(response, { strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>
-          resolve(new Response(body, { status, headers }))
-        }
+        const noBody = [204, 205, 304].includes(status)
+        if (noBody) response.resume()
+        const body = noBody ? null : Readable.toWeb(response, { strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength } }) as ReadableStream<Uint8Array>
+        resolve(new Response(body, { status, headers }))
       } catch {
         response.destroy()
         reject(new AppError('素材服务返回了无效响应，已停止下载。'))
@@ -129,13 +130,13 @@ function audioExtension(bytes: Buffer): 'mp3' | 'wav' {
 
 async function openMedia(initial: URL, signal: AbortSignal, fetcher?: typeof fetch, kind: 'audio' | 'image' = 'audio'): Promise<Response> {
   let url = initial
-  for (let redirects = 0; redirects <= 3; redirects++) {
+  for (let redirects = 0; ; redirects++) {
     const address = await resolvePublic(url)
     if (signal.aborted) throw new TransportError('timeout')
     let response: Response
     try {
       response = fetcher
-        ? await fetcher(url.href, { method: 'GET', redirect: 'manual', credentials: 'omit', headers: { Accept: `${kind}/*, application/octet-stream`, 'Accept-Encoding': 'identity' }, signal })
+        ? await fetcher(url.href, { method: 'GET', redirect: 'manual', credentials: 'omit', headers: mediaHeaders(kind), signal })
         : await pinnedFetch(url, address, signal, kind)
     } catch (error) {
       if (error instanceof AppError) throw error
@@ -165,7 +166,6 @@ async function openMedia(initial: URL, signal: AbortSignal, fetcher?: typeof fet
     }
     return response
   }
-  throw new AppError('素材下载跳转次数过多。')
 }
 
 /** New-provider streaming receiver. The caller owns the size/deadline budget and body cancellation.
@@ -188,31 +188,30 @@ export async function openCloudAudio(url: string, signal: AbortSignal, fetcher?:
   })
 }
 
-async function receiveMedia(initial: URL, signal: AbortSignal, fetcher?: typeof fetch, kind: 'audio' | 'image' = 'audio'): Promise<Buffer> {
-  return readLimited(await openMedia(initial, signal, fetcher, kind), kind === 'image' ? IMAGE_LIMIT : AUDIO_LIMIT, signal)
-}
-
-export async function downloadAudio(url: string, directory: string, assetId: string, fetcher?: typeof fetch): Promise<{ fileName: string }> {
+async function downloadBytes(kind: 'audio' | 'image', url: string, directory: string, assetId: string, fetcher?: typeof fetch, parentSignal?: AbortSignal): Promise<Buffer> {
   assertAssetId(assetId)
   const initial = checkedURL(url)
   // Fail invalid project directories before contacting a remote server.
-  await assetFolder(directory, 'audio', true)
-  let bytes: Buffer
+  await assetFolder(directory, kind, true)
+  const limit = kind === 'audio' ? AUDIO_LIMIT : IMAGE_LIMIT
   try {
-    bytes = await withTimeout(90_000, async (signal) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try { return await receiveMedia(initial, signal, fetcher) } catch (error) {
-          if (!(error instanceof TransportError) || attempt === 2 || signal.aborted) throw error
-          await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)))
+    return await withTimeout(90_000, async signal => {
+      for (let attempt = 1; ; attempt++) {
+        try { return await readLimited(await openMedia(initial, signal, fetcher, kind), limit, signal) } catch (error) {
+          if (!(error instanceof TransportError) || attempt === 3 || signal.aborted) throw error
+          await new Promise(resolve => setTimeout(resolve, 300 * attempt))
           if (signal.aborted) throw new TransportError('timeout')
         }
       }
-      throw new TransportError('network')
-    })
+    }, parentSignal)
   } catch (error) {
     if (error instanceof AppError) throw error
-    throw new AppError('音频下载连接失败或超过 90 秒，请检查网络后重试下载。')
+    throw new AppError(kind === 'audio' ? '音频下载连接失败或超过 90 秒，请检查网络后重试下载。' : '图片下载连接失败或超过 90 秒；未重新生成，请检查网络及服务商后台。')
   }
+}
+
+export async function downloadAudio(url: string, directory: string, assetId: string, fetcher?: typeof fetch): Promise<{ fileName: string }> {
+  const bytes = await downloadBytes('audio', url, directory, assetId, fetcher)
   const extension = audioExtension(bytes)
   const folder = await assetFolder(directory, 'audio')
   try { await atomicBuffer(join(folder, `${assetId}.${extension}`), bytes) } catch { throw new AppError('音频保存失败，请检查存储空间和权限。') }
@@ -251,24 +250,6 @@ export async function saveImage(base64: string, directory: string, assetId: stri
 }
 
 export async function downloadImage(url: string, directory: string, assetId: string, fetcher?: typeof fetch, parentSignal?: AbortSignal): Promise<SavedImage> {
-  assertAssetId(assetId)
-  const initial = checkedURL(url)
-  await assetFolder(directory, 'image', true)
-  let bytes: Buffer
-  try {
-    bytes = await withTimeout(90_000, async signal => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try { return await receiveMedia(initial, signal, fetcher, 'image') } catch (error) {
-          if (!(error instanceof TransportError) || attempt === 2 || signal.aborted) throw error
-          await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)))
-          if (signal.aborted) throw new TransportError('timeout')
-        }
-      }
-      throw new TransportError('network')
-    }, parentSignal)
-  } catch (error) {
-    if (error instanceof AppError) throw error
-    throw new AppError('图片下载连接失败或超过 90 秒；未重新生成，请检查网络及服务商后台。')
-  }
+  const bytes = await downloadBytes('image', url, directory, assetId, fetcher, parentSignal)
   return saveImageBytes(bytes, directory, assetId)
 }

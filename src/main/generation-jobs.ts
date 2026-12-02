@@ -173,12 +173,14 @@ export class GenerationQueue {
       else await this.image(request, signal, creating)
     } catch (error) {
       const current = this.deps.db.get('requests', request.id)
+      const recoverable = Boolean(current.taskId || current.outputs?.length)
+      const awaitingReceipt = creating && !recoverable
       if (this.closing || signal.aborted) {
-        await this.change(request.id, { status: creating && !current.taskId && !current.outputs?.length ? 'unknown' : 'paused', recoverable: Boolean(current.taskId || current.outputs?.length), detail: '本机等待已停止，原任务保留；服务端可能仍在处理。' })
+        await this.change(request.id, { status: awaitingReceipt ? 'unknown' : 'paused', recoverable, detail: '本机等待已停止，原任务保留；服务端可能仍在处理。' })
         return
       }
-      const uncertain = creating && !current.taskId && !current.outputs?.length && (error instanceof AppError ? error.uncertain : true)
-      await this.change(request.id, { status: uncertain ? 'unknown' : 'failed', recoverable: Boolean(current.taskId || current.outputs?.length), error: safeError(error).slice(0, 4000), detail: current.assetIds.length ? `已保存 ${current.assetIds.length} 个结果；只补缺失结果，不重新生成。` : '未自动重发，已保存文件保留。' })
+      const uncertain = awaitingReceipt && (error instanceof AppError ? error.uncertain : true)
+      await this.change(request.id, { status: uncertain ? 'unknown' : 'failed', recoverable, error: safeError(error).slice(0, 4000), detail: current.assetIds.length ? `已保存 ${current.assetIds.length} 个结果；只补缺失结果，不重新生成。` : '未自动重发，已保存文件保留。' })
       // Pause only this confirmed submission, not unrelated projects/providers already queued.
       await this.deps.db.transact(() => this.deps.db.list('requests').filter(next => next.submissionId === request.submissionId && next.status === 'pending').map(next => {
         this.lanes[next.kind].queue.delete(next.id); return { table: 'requests', id: next.id, value: { ...next, status: 'paused', updatedAt: now(), detail: '本提交出现错误，后续请求已暂停，请核对后继续。' } }
@@ -219,7 +221,8 @@ export class GenerationQueue {
     if (signal.aborted) return
     const current = this.deps.db.get('requests', request.id), results = matchMusicResults(binding, task.choices ?? [], current.outputs, [], request.id)
     await this.change(request.id, { outputs: results.map(result => result.output), actualModel: task.model ?? current.actualModel, status: 'saving', detail: '下载、校验并登记所有返回结果' })
-    const storage = await this.storage(current), errors: string[] = []
+    const storage = await this.storage(current)
+    let firstError: string | undefined
     for (const { output, choice } of results) {
       if (signal.aborted) return
       const savedRequest = this.deps.db.get('requests', request.id)
@@ -236,9 +239,9 @@ export class GenerationQueue {
           if (!row.assetIds.includes(asset.id)) row.assetIds.push(asset.id)
           row.updatedAt = now()
         })
-      } catch (error) { errors.push(safeError(error)) }
+      } catch (error) { firstError ??= safeError(error) }
     }
-    if (errors.length) throw new AppError(`部分结果未保存：${errors[0]}`)
+    if (firstError !== undefined) throw new AppError(`部分结果未保存：${firstError}`)
     await this.change(request.id, { status: 'succeeded', recoverable: false, error: undefined, detail: `请求完成，返回 ${results.length} 个结果，已全部保存/登记。` })
   }
   private async image(request: GenerationRequest, signal: AbortSignal, creating: boolean): Promise<void> {
