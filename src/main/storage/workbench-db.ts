@@ -6,18 +6,13 @@ import { atomicJson, isMissing, readJson, SerialQueue } from './atomic'
 import { managedDirectory } from './managed'
 import { AppError } from '../providers/http'
 import { generationProjectSchema, entrySchema, requestSchema, submissionSchema, compositionProjectSchema, executionBatchSchema, apiRecordSchema, workbenchSettingsSchema } from '../../shared/workbench-schemas'
-import type { GenerationProject, GenerationEntry, GenerationRequest, GenerationSubmission, CompositionProject, ExecutionBatch, WorkbenchSettings } from '../../shared/workbench-types'
-
-export type ApiRecord = z.infer<typeof apiRecordSchema>
-export interface Tables {
-  generation: GenerationProject; entries: GenerationEntry; requests: GenerationRequest; submissions: GenerationSubmission
-  composition: CompositionProject; executions: ExecutionBatch; apis: ApiRecord; settings: WorkbenchSettings
-}
-export type Table = keyof Tables
-export interface Change { table: Table; id: string; value: unknown }
-const tables = ['generation', 'entries', 'requests', 'submissions', 'composition', 'executions', 'apis', 'settings'] as const
-const schemas: Record<Table, z.ZodType> = { generation: generationProjectSchema, entries: entrySchema, requests: requestSchema, submissions: submissionSchema,
+export const tableSchemas = { generation: generationProjectSchema, entries: entrySchema, requests: requestSchema, submissions: submissionSchema,
   composition: compositionProjectSchema, executions: executionBatchSchema, apis: apiRecordSchema, settings: workbenchSettingsSchema }
+export type Table = keyof typeof tableSchemas
+export type Tables = { [K in Table]: z.output<(typeof tableSchemas)[K]> }
+export type ApiRecord = Tables['apis']
+export interface Change { table: Table; id: string; value: unknown }
+export const tables = Object.keys(tableSchemas) as Table[]
 const recordKey = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/)
 const indexSchema = z.object({ version: z.literal(1), ids: z.array(recordKey).max(100000) }).strict()
 const changeSchema = z.object({ table: z.enum(tables), id: recordKey, value: z.unknown() }).strict()
@@ -39,7 +34,7 @@ export class WorkbenchDB {
     return changes.map(change => {
       changeSchema.parse(change)
       if (change.id === 'index') throw new AppError('记录标识不正确')
-      const value = schemas[change.table].parse(change.value) as Record<string, unknown>
+      const value = tableSchemas[change.table].parse(change.value) as Record<string, unknown>
       if (change.table !== 'settings' && (change.table === 'apis' ? value.provider : value.id) !== change.id) throw new AppError('记录与索引标识不一致')
       if (change.table === 'settings' && change.id !== 'current') throw new AppError('设置标识不正确')
       return { ...change, value }

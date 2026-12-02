@@ -7,7 +7,7 @@ import { z } from 'zod'
 import type { ImageDraft, MusicDraft, Project, Settings, VideoDraft } from '../../shared/types'
 import type { VideoBatch, BatchPlan } from '../../shared/library-types'
 import type { AssetOrigin, CompositionDraft, CompositionProject, EntryDraft, ExecutionBatch, GenerationEntry, GenerationProject, GenerationRequest, GenerationSubmission, UsageRecord, WorkbenchSettings } from '../../shared/workbench-types'
-import { apiRecordSchema, compositionProjectSchema, entrySchema, executionBatchSchema, generationProjectSchema, requestSchema, submissionSchema, workbenchSettingsSchema } from '../../shared/workbench-schemas'
+import { workbenchSettingsSchema } from '../../shared/workbench-schemas'
 import { videoBatchSchema } from '../../shared/batch-schemas'
 import { decodeLegacyProject, decodeLegacySettings, legacyDefaultAceStep, legacyProjectIndexSchema, legacyReceiptSchema, legacySecretsSchema, stableMigrationId, type DecodedProject, type LegacyReceipt } from '../migration/legacy-decode'
 import { AppError } from '../providers/http'
@@ -15,7 +15,7 @@ import { atomicJson, isMissing, SerialQueue } from './atomic'
 import { libraryConfigSchema, libraryIndexSchema, libraryRecordSchema, localLibraryPath, type LibraryRecord } from './library-validation'
 import type { AssetRegistration, AssetStore } from './assets-v2'
 import type { SecretStore } from './secrets'
-import type { Change, Table, WorkbenchDB } from './workbench-db'
+import { tables, tableSchemas, type Change, type WorkbenchDB } from './workbench-db'
 
 export interface V4MigrationInspection { mediaRoot: string; legacySettings?: Settings; warnings: string[] }
 export interface V4MigrationOptions {
@@ -108,36 +108,41 @@ class Sources {
     } catch { throw sourceError(directory) }
   }
 }
-async function readSnapshot(dataDir: string, defaultMediaRoot: string, saved?: Map<string, Source>): Promise<Snapshot> {
-  const source = new Sources(saved), warnings: string[] = []
+async function readSnapshot(dataDir: string, defaultMediaRoot: string, journal?: Journal): Promise<Snapshot> {
+  const source = new Sources(journal ? await readArchive(dataDir, journal) : undefined), warnings: string[] = []
   const parse = <T>(file: string, schema: z.ZodType<T>, value: unknown): T => { try { return schema.parse(value) } catch { throw sourceError(file, '结构或引用不兼容') } }
+  const readOptional = async <T>(file: string, schema: z.ZodType<T>) => {
+    const raw = await source.read(file)
+    return raw === undefined ? undefined : parse(file, schema, raw)
+  }
+  const detail = async <T>(file: string, schema: z.ZodType<T>, label: string): Promise<T> => {
+    const name = path.basename(file)
+    if (!name.endsWith('.json') || !uuid.safeParse(name.slice(0, -5)).success) throw sourceError(file, `${label}文件名不安全`)
+    return parse(file, schema, await source.read(file, true))
+  }
   const settingsFile = path.join(dataDir, 'settings.json'), rawSettings = await source.read(settingsFile)
   let legacySettings: Settings | undefined
   if (rawSettings !== undefined) { try { legacySettings = decodeLegacySettings(rawSettings) } catch { throw sourceError(settingsFile, '不是可解码的 V1–V4 设置（V5 必须有迁移日志）') } }
-  const configFile = path.join(dataDir, 'library', 'config.json'), rawConfig = await source.read(configFile)
-  const config = rawConfig === undefined ? undefined : parse(configFile, libraryConfigSchema, rawConfig)
-  const mediaRoot = config?.root ?? (legacySettings ? path.join(legacySettings.projectRoot, '总素材库') : defaultMediaRoot)
+  const config = await readOptional(path.join(dataDir, 'library', 'config.json'), libraryConfigSchema)
+  const mediaRoot = config?.root ?? (legacySettings ? path.join(legacySettings.projectRoot, '总素材库') : journal?.mediaRoot ?? defaultMediaRoot)
   if (!localLibraryPath(mediaRoot)) throw sourceError(mediaRoot, '媒体根不安全')
-  const projectIndex = path.join(dataDir, 'projects.json'), rawIndex = await source.read(projectIndex)
-  const index = rawIndex === undefined ? { projects: [] } : parse(projectIndex, legacyProjectIndexSchema, rawIndex)
+  const projectIndex = path.join(dataDir, 'projects.json'), index = await readOptional(projectIndex, legacyProjectIndexSchema)
   const projects: DecodedProject[] = []
-  for (const registration of index.projects) {
+  for (const registration of index?.projects ?? []) {
     const file = path.join(registration.directory, 'project.json'), raw = await source.read(file, true)
     try { projects.push(decodeLegacyProject(raw, registration.directory, registration.id)) } catch { throw sourceError(file, '项目结构、标识或引用不兼容') }
   }
   for (const reference of [config?.generationProjectId, legacySettings?.lastProjectId]) if (reference && !projects.some(item => item.project.id === reference)) throw sourceError(projectIndex, `项目 ${reference} 详情缺失`)
-  const libraryIndex = path.join(dataDir, 'library', 'index.json'), rawLibraryIndex = await source.read(libraryIndex)
-  const libraryIds = rawLibraryIndex === undefined ? [] : parse(libraryIndex, libraryIndexSchema, rawLibraryIndex).ids
+  const libraryIndex = path.join(dataDir, 'library', 'index.json'), libraryIds = (await readOptional(libraryIndex, libraryIndexSchema))?.ids
   const records: LibraryRecord[] = []
   for (const name of await source.names(path.join(dataDir, 'library', 'items'))) {
     const file = path.join(dataDir, 'library', 'items', name)
-    if (!name.endsWith('.json') || !uuid.safeParse(name.slice(0, -5)).success) throw sourceError(file, '详情文件名不安全')
-    const record = parse(file, libraryRecordSchema, await source.read(file, true))
+    const record = await detail(file, libraryRecordSchema, '详情')
     if (record.item.id !== name.slice(0, -5)) throw sourceError(file, '详情标识不匹配')
     records.push(record)
   }
-  if ((!config && (libraryIds.length || records.length)) || libraryIds.some(id => !records.some(record => record.item.id === id))) throw sourceError(libraryIndex, '配置或索引引用的详情缺失')
   const byId = new Map(records.map(record => [record.item.id, record]))
+  if ((!config && (libraryIds?.length || records.length)) || libraryIds?.some(id => !byId.has(id))) throw sourceError(libraryIndex, '配置或索引引用的详情缺失')
   for (const record of records) {
     const seen = new Set<string>(); let current = record
     while (current.aliasOf) {
@@ -149,17 +154,15 @@ async function readSnapshot(dataDir: string, defaultMediaRoot: string, saved?: M
     }
   }
   const batches: VideoBatch[] = [], batchDirectory = path.join(dataDir, 'video-batches')
-  const batchIndexFile = path.join(batchDirectory, 'index.json'), rawBatchIndex = await source.read(batchIndexFile)
-  const batchIds = rawBatchIndex === undefined ? [] : parse(batchIndexFile, libraryIndexSchema, rawBatchIndex).ids
+  const batchIndexFile = path.join(batchDirectory, 'index.json'), batchIds = (await readOptional(batchIndexFile, libraryIndexSchema))?.ids
   for (const name of (await source.names(batchDirectory)).filter(name => name !== 'index.json')) {
     const file = path.join(batchDirectory, name)
-    if (!name.endsWith('.json') || !uuid.safeParse(name.slice(0, -5)).success) throw sourceError(file, '批次文件名不安全')
-    const batch = parse(file, videoBatchSchema, await source.read(file, true))
+    const batch = await detail(file, videoBatchSchema, '批次')
     if (batch.id !== name.slice(0, -5) || !localLibraryPath(batch.directory) || !path.basename(batch.directory).endsWith(`-${batch.id}`)) throw sourceError(file, '批次标识或目录不安全')
     if (batch.plan.assets.some(asset => !byId.has(asset.id)) || [...batch.plan.request.audioIds, ...batch.plan.request.imageIds, ...batch.jobs.flatMap(job => [...job.group.audioIds, job.group.imageId])].some(id => !batch.plan.assets.some(asset => asset.id === id))) throw sourceError(file, '批次素材快照或库详情缺失')
     batches.push(batch)
   }
-  if (batchIds.some(id => !batches.some(batch => batch.id === id))) throw sourceError(batchIndexFile, '批次详情缺失')
+  if (batchIds?.some(id => !batches.some(batch => batch.id === id))) throw sourceError(batchIndexFile, '批次详情缺失')
   const receipts: LegacyReceipt[] = []
   for (const name of await source.names(path.join(dataDir, 'export-receipts'))) {
     const file = path.join(dataDir, 'export-receipts', name), receipt = parse(file, legacyReceiptSchema, await source.read(file, true))
@@ -177,16 +180,13 @@ async function readSnapshot(dataDir: string, defaultMediaRoot: string, saved?: M
   for (const receipt of receipts) claimPublication(receipt.id, receipt.kind, receipt.ownerId, receipt.directory)
   // SecretStore can upgrade V1/V2 before migrateV4. Preserve its exact originals too, never decrypt.
   const secretNames = ['secrets.json', ...(await source.names(dataDir)).filter(name => /^secrets\.json\.v[12]-[a-f0-9-]{36}\.bak$/.test(name))]
-  for (const name of unique(secretNames)) {
-    const file = path.join(dataDir, name), raw = await source.read(file)
-    if (raw !== undefined) parse(file, legacySecretsSchema, raw)
-  }
-  if (!config && !legacySettings && (rawIndex !== undefined || rawLibraryIndex !== undefined || rawBatchIndex !== undefined || receipts.length)) throw sourceError(settingsFile, '已有旧数据但媒体根设置缺失，不能使用新安装默认目录')
+  for (const name of unique(secretNames)) await readOptional(path.join(dataDir, name), legacySecretsSchema)
+  if (!config && !legacySettings && (index || libraryIds || batchIds || receipts.length)) throw sourceError(settingsFile, '已有旧数据但媒体根设置缺失，不能使用新安装默认目录')
   for (const { project } of projects) for (const job of project.musicJobs) for (const output of job.outputs ?? []) {
     if (output.status === 'saved' && !project.audio.some(asset => asset.id === output.assetId) && !records.some(record => record.item.origins.some(origin => origin.projectId === project.id && origin.assetId === output.assetId))) throw sourceError(project.directory, `已保存结果 ${output.assetId} 的素材详情缺失`)
   }
-  if (records.some(record => !libraryIds.includes(record.item.id))) warn(warnings, '旧素材库存在已保存但未入索引的详情，已纳入迁移；旧索引保持原样。')
-  if (batches.some(batch => !batchIds.includes(batch.id))) warn(warnings, '旧批次存在未入索引的详情，已纳入迁移；旧索引保持原样。')
+  if (records.some(record => !libraryIds?.includes(record.item.id))) warn(warnings, '旧素材库存在已保存但未入索引的详情，已纳入迁移；旧索引保持原样。')
+  if (batches.some(batch => !batchIds?.includes(batch.id))) warn(warnings, '旧批次存在未入索引的详情，已纳入迁移；旧索引保持原样。')
   return { mediaRoot, legacySettings, config, projects, records, batches, receipts, warnings, sources: [...source.files.values()] }
 }
 const migrationDir = (dataDir: string) => path.join(dataDir, 'migration-v4')
@@ -238,12 +238,12 @@ async function backup(dataDir: string, snapshot: Snapshot): Promise<string> {
 export async function inspectV4Migration(dataDir: string, defaultMediaRoot: string): Promise<V4MigrationInspection> {
   const directory = migrationDir(dataDir), marker = await optional(path.join(directory, 'complete.json'), markerSchema)
   if (marker) {
-    const settings = await optional(path.join(dataDir, 'workbench', 'settings', 'current.json'), workbenchSettingsSchema)
-    if (!settings) throw sourceError(path.join(dataDir, 'workbench', 'settings', 'current.json'), '已完成迁移但权威设置缺失')
+    const settingsFile = path.join(dataDir, 'workbench', 'settings', 'current.json'), settings = await optional(settingsFile, workbenchSettingsSchema)
+    if (!settings) throw sourceError(settingsFile, '已完成迁移但权威设置缺失')
     return { mediaRoot: settings.mediaRoot, warnings: marker.warnings }
   }
   const journal = await optional(path.join(directory, 'journal.json'), journalSchema)
-  const snapshot = await readSnapshot(dataDir, journal?.mediaRoot ?? defaultMediaRoot, journal ? await readArchive(dataDir, journal) : undefined)
+  const snapshot = await readSnapshot(dataDir, defaultMediaRoot, journal)
   if (journal && journal.mediaRoot !== snapshot.mediaRoot) throw sourceError(directory, '日志与备份媒体根不一致')
   const secret = snapshot.sources.find(source => keyPath(source.source) === keyPath(path.join(dataDir, 'secrets.json')))
   if (secret) inspectedSecrets.set(keyPath(dataDir), secret)
@@ -269,7 +269,10 @@ function reserveIdentities(snapshot: Snapshot, journal: Journal): void {
 const assetKey = (project: string, id: string) => `asset/${project}/${id}`
 const libraryKey = (id: string) => `library/${id}`
 const videoKey = (id: string) => `video/${id}`
-function baseLibrary(record: LibraryRecord, records: Map<string, LibraryRecord>): string { let current = record; while (current.aliasOf) current = records.get(current.aliasOf)!; return current.item.id }
+function receiptProjectId(journal: Journal, receipt: LegacyReceipt): string {
+  return mapped(journal, `composition/${receipt.kind === 'batch' ? 'batch' : 'single'}/${receipt.ownerId}`)
+}
+function baseLibrary(record: LibraryRecord, records: Map<string, LibraryRecord>): LibraryRecord { let current = record; while (current.aliasOf) current = records.get(current.aliasOf)!; return current }
 function musicDraft(draft: MusicDraft): EntryDraft { const { count: _count, ...rest } = draft; void _count; return rest }
 function imageDraft(draft: ImageDraft, provider?: 'siliconflow'): EntryDraft { return { model: draft.model, prompt: draft.prompt, size: draft.size, ...(provider ? { provider } : {}) } }
 function relatedAudio(asset: Project['audio'][number]): string[] {
@@ -308,7 +311,7 @@ async function registerAssets(snapshot: Snapshot, journal: Journal, assets: V4Mi
   }
   await root(snapshot.mediaRoot)
   for (const record of snapshot.records.slice().sort((a, b) => Number(!!a.aliasOf) - Number(!!b.aliasOf) || a.item.id.localeCompare(b.item.id))) {
-    const targetId = baseLibrary(record, records), target = records.get(targetId)!, item = record.item
+    const target = baseLibrary(record, records).item, targetId = target.id, item = record.item
     for (const location of record.locations) {
       const directory = location.type === 'managed' ? snapshot.mediaRoot : location.directory
       const audio = location.type === 'project' && item.kind === 'audio' ? snapshot.projects.find(p => p.project.id === location.projectId)?.project.audio.find(a => a.id === location.assetId) : undefined
@@ -318,7 +321,7 @@ async function registerAssets(snapshot: Snapshot, journal: Journal, assets: V4Mi
       for (const oldOrigin of matchingOrigins.length ? matchingOrigins : [item.origins[0]]) {
         const { assetId: legacyAssetId, type, ...rest } = oldOrigin
         const origin: AssetOrigin = { ...rest, type: type === 'import' ? 'import' : 'legacy', ...(legacyAssetId ? { legacyAssetId } : {}) }
-        await register(libraryKey(item.id), directory, { id: targetId, kind: item.kind, name: target.item.name, createdAt: target.item.createdAt, origin, fileName: location.fileName,
+        await register(libraryKey(item.id), directory, { id: targetId, kind: item.kind, name: target.name, createdAt: target.createdAt, origin, fileName: location.fileName,
           expectedSha256: item.sha256, metadata: { format: item.format, durationSeconds: item.durationSeconds, width: item.width, height: item.height }, ...(audio ? { relatedFiles: relatedAudio(audio) } : {}) })
       }
     }
@@ -350,7 +353,7 @@ async function registerAssets(snapshot: Snapshot, journal: Journal, assets: V4Mi
     directory: project.directory, fileName: job.fileName!, createdAt: job.finishedAt ?? project.updatedAt, durationSeconds: job.durationSeconds!, origin: { type: 'legacy', name: project.name, projectId: mapped(journal, `composition/single/${project.id}`) } })
   for (const receipt of snapshot.receipts.filter(receipt => journal.reconciled.includes(receipt.id))) videos.set(receipt.id, { directory: receipt.directory, fileName: receipt.fileName, createdAt: receipt.finishedAt,
     durationSeconds: receipt.durationSeconds, sha256: receipt.sha256, origin: { type: 'legacy', name: receipt.name,
-      projectId: mapped(journal, receipt.kind === 'batch' ? `composition/batch/${receipt.ownerId}` : `composition/single/${receipt.ownerId}`), ...(receipt.kind === 'batch' ? { batchId: receipt.ownerId } : {}) } })
+      projectId: receiptProjectId(journal, receipt), ...(receipt.kind === 'batch' ? { batchId: receipt.ownerId } : {}) } })
   for (const [id, video] of videos) await register(videoKey(id), video.directory, { id: mapped(journal, videoKey(id), records.has(id) ? undefined : id), kind: 'video',
     name: path.posix.basename(video.fileName), createdAt: video.createdAt, origin: video.origin, fileName: video.fileName, expectedSha256: video.sha256, metadata: { format: 'mp4', durationSeconds: video.durationSeconds } })
   // Later duplicate proofs can redirect earlier placeholders; persist final canonical IDs once.
@@ -433,7 +436,7 @@ function compositionChanges(snapshot: Snapshot, journal: Journal): Change[] {
 function usageRecords(snapshot: Snapshot, journal: Journal): UsageRecord[] {
   const usages = new Map<string, UsageRecord>(), libraryId = (id: string) => journal.canonical[libraryKey(id)] ?? id
   for (const receipt of snapshot.receipts.filter(receipt => journal.reconciled.includes(receipt.id))) usages.set(receipt.id, {
-    version: 2, id: receipt.id, videoId: journal.canonical[videoKey(receipt.id)], projectId: mapped(journal, receipt.kind === 'batch' ? `composition/batch/${receipt.ownerId}` : `composition/single/${receipt.ownerId}`),
+    version: 2, id: receipt.id, videoId: journal.canonical[videoKey(receipt.id)], projectId: receiptProjectId(journal, receipt),
     name: receipt.name, finishedAt: receipt.finishedAt, durationSeconds: receipt.durationSeconds, assetIds: unique(receipt.assetIds.map(id => journal.canonical[libraryKey(id)] ?? journal.canonical[assetKey(receipt.ownerId, id)] ?? id)), uncertainAssetIds: [] })
   for (const batch of snapshot.batches) for (const job of batch.jobs) if (job.status === 'succeeded' && !usages.has(job.id)) usages.set(job.id, { version: 2, id: job.id, videoId: journal.canonical[videoKey(job.id)],
     projectId: mapped(journal, `composition/batch/${batch.id}`), name: batch.name, finishedAt: job.finishedAt ?? batch.updatedAt, durationSeconds: job.durationSeconds!,
@@ -460,16 +463,14 @@ function apiChanges(snapshot: Snapshot, journal: Journal, secrets: V4MigrationOp
   else if (snapshot.legacySettings) warn(journal.warnings, 'ACE-Step 只有旧版自动默认连接，无法判断是否曾配置；没有伪装成已添加 API，可在设置中手动添加。')
   return changes
 }
-const schemas: Record<Table, z.ZodType> = { generation: generationProjectSchema, entries: entrySchema, requests: requestSchema, submissions: submissionSchema,
-  composition: compositionProjectSchema, executions: executionBatchSchema, apis: apiRecordSchema, settings: workbenchSettingsSchema }
 async function performMigration(options: V4MigrationOptions): Promise<{ warnings: string[] }> {
   const { dataDir, defaultMediaRoot, db, assets, secrets } = options, directory = migrationDir(dataDir), markerFile = path.join(directory, 'complete.json')
   const marker = await optional(markerFile, markerSchema)
   if (marker) { if (!db.has('settings', 'current')) throw sourceError(directory, '完成标记存在但权威设置缺失'); return { warnings: marker.warnings } }
   const journalFile = path.join(directory, 'journal.json'); let journal = await optional(journalFile, journalSchema)
-  const snapshot = await readSnapshot(dataDir, journal?.mediaRoot ?? defaultMediaRoot, journal ? await readArchive(dataDir, journal) : undefined)
+  const snapshot = await readSnapshot(dataDir, defaultMediaRoot, journal)
   if (!journal) {
-    if ((Object.keys(schemas) as Table[]).some(table => db.list(table).length)) throw sourceError(directory, '已有新工作区记录但缺少迁移日志，拒绝混入或覆盖')
+    if (tables.some(table => db.list(table).length)) throw sourceError(directory, '已有新工作区记录但缺少迁移日志，拒绝混入或覆盖')
     const backupHash = await backup(dataDir, snapshot)
     journal = { version: 4, startedAt: new Date().toISOString(), mediaRoot: snapshot.mediaRoot, backupHash, step: 'backed-up', mappings: {}, canonical: {}, reconciled: [], warnings: snapshot.warnings }
     await atomicJson(journalFile, journal, LIMIT)
@@ -493,7 +494,7 @@ async function performMigration(options: V4MigrationOptions): Promise<{ warnings
     const key = `${change.table}/${change.id}`
     if (seen.has(key)) throw sourceError(directory, `旧记录标识冲突 ${key}`)
     seen.add(key)
-    try { change.value = clean(schemas[change.table].parse(change.value)) } catch { throw sourceError(directory, `转换后的 ${key} 超出新结构限制，未截断历史`) }
+    try { change.value = clean(tableSchemas[change.table].parse(change.value)) } catch { throw sourceError(directory, `转换后的 ${key} 超出新结构限制，未截断历史`) }
     if (db.has(change.table, change.id) && !isDeepStrictEqual(clean(db.get(change.table, change.id)), change.value)) throw sourceError(directory, `已有 ${key} 与迁移记录冲突，未覆盖`)
   }
   const usages = usageRecords(snapshot, journal)

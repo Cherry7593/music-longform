@@ -3,7 +3,7 @@ import { opendir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
 import type { ImportResult } from '../../shared/library-types'
-import type { AssetOrigin, MediaKind, UsageRecord, WorkbenchAsset } from '../../shared/workbench-types'
+import type { MediaKind, UsageRecord, WorkbenchAsset } from '../../shared/workbench-types'
 import { ensureLibraryDirectory, safeLibraryPath, stageImport, type MediaMetadata } from '../library/imports'
 import { AssetValidator, fingerprintRaw, pathKey, readMetadata, safeAncestors, sameStamp, stamp } from '../library/assets-v4-media'
 import { LIMITS, hashSchema, indexSchema, kindSchema, mediaFile, metadataSchema, nameSchema, originSchema, ownerFor, recordSchema,
@@ -12,12 +12,7 @@ import { AppError } from '../providers/http'
 import { atomicJson, isMissing, SerialQueue } from './atomic'
 import { localLibraryPath } from './library-validation'
 
-export interface AssetRegistration {
-  id: string; kind: MediaKind; name: string; createdAt: string; origin: AssetOrigin; rootId: string; fileName: string
-  relatedFiles?: string[]; expectedSha256?: string
-  metadata?: { format?: string; durationSeconds?: number; width?: number; height?: number }
-  allowMissing?: boolean; validated?: boolean
-}
+export type AssetRegistration = z.infer<typeof registrationSchema>
 export interface AssetStoreOptions { dataDir: string; root: string; getFFmpegPath: () => string | undefined }
 const registrationSchema = z.object({
   id: uuid, kind: kindSchema, name: nameSchema, createdAt: timeSchema, origin: originSchema, rootId: uuid, fileName: relativeSchema,
@@ -464,28 +459,26 @@ export class AssetStore {
         stage = await stageImport(source, kind, root)
         const proof = await this.validator.inspect(stage.path, kind, stage.sha256)
         const duplicate = this.duplicate(kind, proof.fingerprint.sha256)
-        if (duplicate) {
-          const duplicateLease = this.pin([duplicate.asset.id], 'internal:import-duplicate')
-          try {
-            await this.verify(duplicate.asset.id)
-            if (!duplicate.locations.some(location => location.rootId === this.managedId)) {
-              const published = await stage.publish(duplicate.asset.id, proof.metadata.format as MediaMetadata['format'])
-              await stage.dispose(); stage = undefined
-              await this.registerInternal({ id: duplicate.asset.id, kind, name, createdAt: duplicate.asset.createdAt, origin: { type: 'import', name }, rootId: this.managedId, fileName: published.fileName, expectedSha256: proof.fingerprint.sha256 }, { proof, source: path.resolve(source) })
-            } else await this.queue.run(async () => {
-              const record = clone(this.record(duplicate.asset.id)); this.live(record)
+        const duplicateLease = duplicate ? this.pin([duplicate.asset.id], 'internal:import-duplicate') : undefined
+        try {
+          if (duplicate) await this.verify(duplicate.asset.id)
+          const id = duplicate?.asset.id ?? randomUUID()
+          let assetId = id
+          if (duplicate?.locations.some(location => location.rootId === this.managedId)) {
+            await this.queue.run(async () => {
+              const record = clone(this.record(id)); this.live(record)
               record.importPaths = unique([...record.importPaths, path.resolve(source)], pathKey)
               record.asset.origins = unique([...record.asset.origins, { type: 'import' as const, name }], origin => JSON.stringify(origin))
               record.asset.updatedAt = now(); await this.commit(record)
             })
-            result.entries.push({ name, status: 'duplicate', assetId: duplicate.asset.id })
-          } finally { duplicateLease() }
-        } else {
-          const id = randomUUID(); const published = await stage.publish(id, proof.metadata.format as MediaMetadata['format'])
-          await stage.dispose(); stage = undefined
-          const asset = await this.registerInternal({ id, kind, name, createdAt: now(), origin: { type: 'import', name }, rootId: this.managedId, fileName: published.fileName, expectedSha256: proof.fingerprint.sha256 }, { proof, source: path.resolve(source) })
-          result.entries.push({ name, status: asset.id === id ? 'imported' : 'duplicate', assetId: asset.id })
-        }
+          } else {
+            const published = await stage.publish(id, proof.metadata.format as MediaMetadata['format'])
+            await stage.dispose(); stage = undefined
+            const asset = await this.registerInternal({ id, kind, name, createdAt: duplicate?.asset.createdAt ?? now(), origin: { type: 'import', name }, rootId: this.managedId, fileName: published.fileName, expectedSha256: proof.fingerprint.sha256 }, { proof, source: path.resolve(source) })
+            assetId = duplicate?.asset.id ?? asset.id
+          }
+          result.entries.push({ name, status: !duplicate && assetId === id ? 'imported' : 'duplicate', assetId })
+        } finally { duplicateLease?.() }
       } catch (error) { result.entries.push({ name, status: 'failed', error: message(error, '素材导入或保存失败；外部原件未修改，已有文件未覆盖。') }) }
       finally { await stage?.dispose(); release?.() }
     }

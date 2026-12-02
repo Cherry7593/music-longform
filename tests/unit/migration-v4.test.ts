@@ -305,6 +305,19 @@ describe('V4 migration independent storage', () => {
     await expect(readdir(path.join(dataDir, 'migration-v4'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it.each(['library', 'video-batches'])('treats a present but empty %s index as legacy data requiring root settings', async directory => {
+    const file = path.join(dataDir, directory, 'index.json'), original = await save(file, { version: 1, ids: [] })
+    await expect(inspectV4Migration(dataDir, defaultMediaRoot)).rejects.toThrow('媒体根设置缺失')
+    expect(await readFile(file)).toEqual(original)
+  })
+
+  it.each([['library/items', '详情文件名不安全'], ['video-batches', '批次文件名不安全']])('rejects unknown %s filenames before decoding their bytes', async (directory, reason) => {
+    const file = path.join(dataDir, directory, 'unexpected.json'), original = await save(file, null)
+    await expect(inspectV4Migration(dataDir, defaultMediaRoot)).rejects.toThrow(`${file} ${reason}`)
+    expect(await readFile(file)).toEqual(original)
+    await expect(readdir(path.join(dataDir, 'migration-v4'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   it('refuses prepared hash mismatch and tampered recovery backups without marking completion', async () => {
     await save(path.join(dataDir, 'settings.json'), settings())
     const id = randomUUID(), directory = path.join(root, 'output'), data = Buffer.from('the original bytes')
