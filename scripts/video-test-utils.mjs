@@ -1,16 +1,13 @@
-import { build } from 'esbuild'
 import { mkdtemp, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
+import { bundleEngine } from './bundle-engine.mjs'
 
 export const scratchRoot = process.env.PI_SCRATCH_DIR || os.tmpdir()
 export async function loadVideoEngine(directory) {
-  const output = path.join(directory, 'engine.cjs')
-  await build({ stdin: { contents: "export * from './src/main/video/ffmpeg'; export {renderMedia} from './src/main/video/pipeline'; export {VideoJobManager} from './tests/fixtures/v31/main/video/jobs';", resolveDir: path.resolve('.') }, outfile: output, bundle: true, platform: 'node', format: 'cjs', target: 'node24', logLevel: 'silent' })
-  return createRequire(import.meta.url)(output)
+  return bundleEngine(path.join(directory, 'engine.cjs'), "export * from './src/main/video/ffmpeg'; export {renderMedia} from './src/main/video/pipeline'; export {VideoJobManager} from './tests/fixtures/v31/main/video/jobs';", { externalSharp: false })
 }
 export async function makeVideoFixture(options = {}) {
   const { seconds = [8, 8], parent = scratchRoot } = options

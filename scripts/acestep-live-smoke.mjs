@@ -66,12 +66,11 @@ async function readCheckpoint(directory) {
 }
 
 async function loadRuntime(directory) {
-  const { build } = await import('esbuild')
+  const { bundleEngine } = await import('./bundle-engine.mjs')
   // Like music-test-utils, bundle the production implementation, not a second REST client.
   // Include its schemas in the same bundle so AppError identity is preserved too.
-  const sharpEntry = require.resolve('sharp')
   const output = path.join(directory, 'smoke-support.cjs')
-  await build({ stdin: { contents: `
+  const support = await bundleEngine(output, `
     export {MusicRegistry} from './src/main/providers/music-registry';
     export {saveGeneratedAudio} from './src/main/generated-audio';
     export {requireTools} from './src/main/video/ffmpeg';
@@ -81,9 +80,8 @@ async function loadRuntime(directory) {
     export {AppError} from './src/main/providers/http';
     export {mediaResponse} from './src/main/media-protocol';
     export {idSchema} from './src/shared/schemas';
-  `, resolveDir: repository }, outfile: output, bundle: true, platform: 'node', format: 'cjs', target: 'node24',
-    alias: { sharp: sharpEntry }, external: [sharpEntry], logLevel: 'silent' })
-  return { ...require(output), supportFile: output }
+  `, { resolveDir: repository })
+  return { ...support, supportFile: output }
 }
 
 /** No API credentials, remote URLs, app settings, or app profile enter this player. */

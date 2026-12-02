@@ -1,11 +1,10 @@
-import { build } from 'esbuild'
 import { mkdtemp, mkdir, readFile, writeFile, copyFile, lstat } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import path from 'node:path'
 import sharp from 'sharp'
+import { bundleEngine } from './bundle-engine.mjs'
 
 export const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -31,9 +30,7 @@ export async function saveJSON(file, value) {
 /** Only current production serializers/probers and the opt-in TCP fixture; no V3 runtime or existing loader changes. */
 export async function loadV4Fixtures(root) {
   scratchPath(root)
-  const output = path.join(root, `v4-fixtures-${randomUUID()}.cjs`)
-  const sharpEntry = createRequire(import.meta.url).resolve('sharp')
-  await build({ stdin: { contents: `
+  return bundleEngine(path.join(root, `v4-fixtures-${randomUUID()}.cjs`), `
     export * from './src/main/video/ffmpeg';
     export { WorkbenchDB } from './src/main/storage/workbench-db';
     export { AssetStore } from './src/main/storage/assets-v2';
@@ -44,9 +41,7 @@ export async function loadV4Fixtures(root) {
     export { videoBatchSchema } from './src/shared/batch-schemas';
     export { initialEntry, initialComposition, entrySchema, requestSchema, generationProjectSchema, compositionProjectSchema } from './src/shared/workbench-schemas';
     export { startAceStepFixture } from './tests/fixtures/acestep-server';
-  `, resolveDir: workspaceRoot }, outfile: output, bundle: true, platform: 'node', format: 'cjs', target: 'node24',
-  alias: { sharp: sharpEntry }, external: [sharpEntry], logLevel: 'silent' })
-  return createRequire(import.meta.url)(output)
+  `, { resolveDir: workspaceRoot })
 }
 
 /** Empty current V5 profile via the real migration. No fake ciphertext or user-directory access. */

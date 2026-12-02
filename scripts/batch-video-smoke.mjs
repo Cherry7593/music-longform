@@ -3,6 +3,7 @@ import { mkdir, readFile, stat, writeFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import sharp from 'sharp'
 import { makeBatchFixture } from './batch-test-utils.mjs'
+import { amplitude } from './harness-utils.mjs'
 import { checkStaticFrames } from './video-test-utils.mjs'
 
 if (process.argv.includes('--help')) { console.log('node scripts/batch-video-smoke.mjs [--short]\nDefault: 60 distinct 185s tracks + 3 images, three >=1h 1080p videos. --short: 4 tracks + 2 images, >=1min. All data isolated in PI_SCRATCH_DIR.'); process.exit(0) }
@@ -22,12 +23,6 @@ batches.onChanged = batch => {
     const key = `${job.status}:${Math.floor((job.progress ?? 0) / 10)}`
     if (progress.get(job.id) !== key) { progress.set(job.id, key); console.log(`${new Date().toISOString()} video ${job.index + 1}/${batch.jobs.length} ${job.status} ${job.progress ?? '-'}%`) }
   }
-}
-function amplitude(data, frequency) {
-  let real = 0, imaginary = 0
-  const n = data.length / 4
-  for (let i = 0; i < n; i++) { const value = data.readFloatLE(i * 4), phase = 2 * Math.PI * frequency * i / 48000; real += value * Math.cos(phase); imaginary += value * Math.sin(phase) }
-  return 2 * Math.hypot(real, imaginary) / n
 }
 try {
   const initial = await manager.start(plan.id)

@@ -19,7 +19,6 @@ const options = Object.fromEntries(process.argv.slice(2).map(value => {
 }))
 for (const key of Object.keys(options)) if (!['quick', 'encoder', 'mode', 'suite', 'cache', 'keep'].includes(key)) throw new Error(`Unknown --${key}`)
 for (const [key, allowed] of Object.entries({ encoder: ['auto', 'cpu', 'qsv', 'nvenc'], mode: ['all', 'baseline', 'serial', 'parallel'], suite: ['both', 'single', 'batch'], cache: ['both', 'cold'] })) if (options[key] !== undefined && !allowed.includes(options[key])) throw new Error(`Invalid --${key}`)
-const { build } = await import('esbuild')
 const fs = await import('node:fs/promises')
 const { createHash, randomUUID } = await import('node:crypto')
 const { default: path } = await import('node:path')
@@ -27,14 +26,14 @@ const { default: os } = await import('node:os')
 const { createRequire } = await import('node:module')
 const { AsyncLocalStorage } = await import('node:async_hooks')
 const { default: assert } = await import('node:assert/strict')
-const { default: sharp } = await import('sharp')
+const { bundleEngine } = await import('./bundle-engine.mjs')
+const { benchmarkFfmpegBase: base, corpusFrequencies, writeCorpusImage, corpusSongArgs, toneSampleArgs, amplitude, overlap, treeBytes, ffmpegToolStage } = await import('./harness-utils.mjs')
 const require = createRequire(import.meta.url), childProcess = require('node:child_process')
 const scratch = process.env.PI_SCRATCH_DIR ?? os.tmpdir()
 assert.ok(path.isAbsolute(scratch)); assert.equal(path.relative(await fs.realpath(scratch), path.resolve(scratch)), '')
 const root = await fs.mkdtemp(path.join(scratch, 'composition-performance-v4-')), source = path.join(root, 'sources')
 await fs.mkdir(source); console.log(`COMPOSITION_PERFORMANCE_DIR=${root}`)
-const sharpEntry = require.resolve('sharp'), bundle = path.join(root, 'engine.cjs')
-await build({ stdin: { resolveDir: path.resolve('.'), contents: `
+const engine = await bundleEngine(path.join(root, 'engine.cjs'), `
 export * from './src/main/video/ffmpeg';
 export {renderMedia} from './src/main/video/pipeline';
 export {renderMedia as baselineRender} from './tests/fixtures/video-pipeline-v31';
@@ -53,10 +52,8 @@ export {ExportReceiptStore} from './tests/fixtures/v31/main/storage/export-recei
 export {BatchJobManager} from './tests/fixtures/v31/main/video/batch-jobs';
 export {RenderScheduler} from './tests/fixtures/v31/main/video/scheduler';
 export {decorateLibrary} from './tests/fixtures/v31/main/library/usage';
-` }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', target: 'node24', alias: { sharp: sharpEntry }, external: [sharpEntry], logLevel: 'silent' })
-const engine = require(bundle), tools = await engine.requireTools(process.env.FFMPEG_PATH)
+`), tools = await engine.requireTools(process.env.FFMPEG_PATH)
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
-const base = ['-hide_banner', '-nostdin', '-n', '-v', 'error', '-threads', '2', '-filter_threads', '2']
 const seconds = options.quick ? 34 : 1805, duration = seconds * 2 - 3, abort = new AbortController()
 let currentQueue
 process.once('SIGINT', () => { abort.abort(); void currentQueue?.shutdown() })
@@ -66,9 +63,9 @@ const report = { version: 1, createdAt: new Date().toISOString(), root, quick: !
   parameters: { ...engine.initialComposition(), minimumSeconds: options.quick ? 60 : 3600 }, encoder: options.encoder ?? 'auto', threads: 2,
   baseline: { preset: 'ultrafast', tune: 'stillimage', threads: 4, pipeline: 'tests/fixtures/video-pipeline-v31.ts' }, codeHashes: {}, sources: [], experiments: [],
   boundaries: ['Import and setup excluded, planning through publication and usage included.', 'Baseline V3.1 has no video asset registration; V4 includes actual full video registration/decode.', 'Cold/warm mean application validation/static caches; OS/driver caches are not reset.', 'Additional independent output verification follows the timed end-to-end interval.', 'RSS/temp-disk peaks are sampled lower bounds; shared working-set pages may be double-counted; short-lived processes may be missed.', 'Per-job latency includes waiting from confirmation; running time begins at actual analyzing state. No GUI paint latency is included.'] }
-for (const file of ['src/main/video/composition-queue.ts', 'src/main/video/resource-pool.ts', 'src/main/video/pipeline.ts', 'src/main/video/encoders.ts', 'src/main/video/encoder-device.ts', 'src/main/library/assets-v4-media.ts', 'src/main/storage/assets-v2.ts', 'tests/fixtures/video-pipeline-v31.ts', 'tests/fixtures/v31/main/video/batch-jobs.ts']) report.codeHashes[file] = hash(await fs.readFile(file))
+for (const file of ['src/main/video/composition-queue.ts', 'src/main/video/resource-pool.ts', 'src/main/video/pipeline.ts', 'src/main/video/encoders.ts', 'src/main/video/encoder-device.ts', 'src/main/library/assets-v4-media.ts', 'src/main/library/media-probe.ts', 'src/main/library/imports.ts', 'src/main/storage/assets-v2.ts', 'tests/fixtures/video-pipeline-v31.ts', 'tests/fixtures/v31/main/video/batch-jobs.ts']) report.codeHashes[file] = hash(await fs.readFile(file))
 report.harnessHashes = {}
-for (const file of ['scripts/composition-performance.mjs', 'scripts/video-performance-monitor.ps1']) report.harnessHashes[file] = hash(await fs.readFile(file))
+for (const file of ['scripts/composition-performance.mjs', 'scripts/video-performance-monitor.ps1', 'scripts/bundle-engine.mjs', 'scripts/harness-utils.mjs']) report.harnessHashes[file] = hash(await fs.readFile(file))
 const save = async () => fs.writeFile(path.join(root, 'report.json'), JSON.stringify(report, null, 2))
 await save()
 const als = new AsyncLocalStorage(), originalSpawn = childProcess.spawn, intervals = []
@@ -84,33 +81,14 @@ childProcess.spawn = function (file, argv, settings) {
   }
   if (owner && /^(ffmpeg|ffprobe)(\.exe)?$/i.test(path.basename(file))) {
     const row = { jobId: owner.id, process: path.basename(file), started, finished: null }; intervals.push(row)
-    if (owner.enter && /ffmpeg/i.test(file)) {
-      const out = path.basename(argv.at(-1) ?? '')
-      if (/^prepared-/.test(out)) owner.enter('audio')
-      else if (/^(body-|join-|fade-|master\.wav)/.test(out)) owner.enter('mix')
-      else if (out === 'video.partial.mp4') owner.enter('encode')
-      else if (argv.includes('-xerror')) owner.enter('validate')
-    }
+    const stage = owner.enter && /ffmpeg/i.test(file) ? ffmpegToolStage(argv) : undefined
+    if (stage) owner.enter(stage)
     process.once('close', () => { row.finished = performance.now() })
   }
   return process
 }
-function overlap(rows) {
-  const points = rows.filter(row => row.finished != null).flatMap(row => [{ at: row.started, id: row.jobId, delta: 1 }, { at: row.finished, id: row.jobId, delta: -1 }]).sort((a, b) => a.at - b.at || a.delta - b.delta)
-  const active = new Map(); let previous = points[0]?.at ?? 0, overlapMs = 0, peak = 0
-  for (const point of points) { if (active.size > 1) overlapMs += point.at - previous; const n = (active.get(point.id) ?? 0) + point.delta; if (n) active.set(point.id, n); else active.delete(point.id); peak = Math.max(peak, active.size); previous = point.at }
-  return { overlapMs, peak }
-}
-async function tempBytes(directory, included = false) {
-  let size = 0
-  for (const entry of await fs.readdir(directory, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isSymbolicLink()) continue
-    const file = path.join(directory, entry.name), use = included || entry.name.startsWith('.work-') || entry.name === '.render-cache'
-    if (entry.isDirectory()) size += await tempBytes(file, use)
-    else if (use) size += (await fs.stat(file).catch(() => ({ size: 0 }))).size
-  }
-  return size
-}
+const jobOverlap = rows => overlap(rows.filter(row => row.finished != null).map(row => ({ id: row.jobId, start: row.started, end: row.finished })))
+const tempBytes = directory => treeBytes(directory, name => name.startsWith('.work-') || name === '.render-cache')
 async function monitor(directory) {
   const rows = [], errors = [], stopFile = path.join(root, `stop-${randomUUID()}`)
   let bytesPeak = 0, diskSamples = 0, work = Promise.resolve(), buffer = ''
@@ -183,14 +161,13 @@ async function setup(mode, count) {
   }
   return { directory, dataDir, mediaRoot, assets, manager, project, db, batches, receipts, publications, audioIds, imageIds, groups, events, rendered, errors, setupMs: performance.now() - started }
 }
-function amplitude(data, hz) { let re = 0, im = 0; for (let i = 0; i < data.length / 4; i++) { const v = data.readFloatLE(i * 4), angle = 2 * Math.PI * hz * i / 48000; re += v * Math.cos(angle); im += v * Math.sin(angle) }; return 2 * Math.hypot(re, im) / (data.length / 4) }
 async function verifyOutput(file, group, work) {
   const info = await engine.probeMedia(tools, file, abort.signal), video = info.streams.find(stream => stream.codec_type === 'video'), audio = info.streams.find(stream => stream.codec_type === 'audio')
   assert.equal(video.codec_name, 'h264'); assert.equal(video.width, 1920); assert.equal(video.height, 1080); assert.equal(video.r_frame_rate, '30/1'); assert.equal(audio.codec_name, 'aac'); assert.ok(Math.abs(info.durationSeconds - duration) < 0.1)
   const order = []
   for (let index = 0; index < 2; index++) {
     const output = path.join(work, `${randomUUID()}.f32`), at = (index ? seconds - 3 : 0) + seconds / 2
-    await engine.runTool(tools.ffmpeg, [...base, '-ss', String(at), '-i', file, '-t', '0.25', '-map', '0:a:0', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_f32le', '-f', 'f32le', output], { signal: abort.signal })
+    await engine.runTool(tools.ffmpeg, toneSampleArgs(file, at, output), { signal: abort.signal })
     const pcm = await fs.readFile(output), own = amplitude(pcm, group.frequencies[index]), other = amplitude(pcm, group.frequencies[1 - index]); await fs.rm(output)
     assert.ok(own > other * 10 && own > 0.01); order.push({ at, frequency: group.frequencies[index], own, other })
   }
@@ -206,11 +183,11 @@ async function verifyOutput(file, group, work) {
 }
 try {
   for (let index = 0; index < 3; index++) {
-    const imagePath = path.join(source, `image-${index}.png`), frequencies = [220 + 220 * index, 330 + 220 * index], tracks = []
-    await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="${['#cc3366', '#3366cc', '#33aa66'][index]}"/><circle cx="180" cy="190" r="90" fill="#eeee99"/><path d="M300 70L570 400H340Z" fill="#333344"/></svg>`)).png().toFile(imagePath)
+    const imagePath = path.join(source, `image-${index}.png`), frequencies = corpusFrequencies(index), tracks = []
+    await writeCorpusImage(imagePath, index)
     for (let i = 0; i < 2; i++) {
       const file = path.join(source, `song-${index}-${i}.flac`)
-      await engine.runTool(tools.ffmpeg, [...base, '-f', 'lavfi', '-i', `sine=frequency=${frequencies[i]}:sample_rate=48000:duration=${seconds}`, '-ac', '2', '-c:a', 'flac', file], { signal: abort.signal })
+      await engine.runTool(tools.ffmpeg, corpusSongArgs(frequencies[i], seconds, file), { signal: abort.signal })
       tracks.push({ path: file, durationSeconds: seconds, sha256: hash(await fs.readFile(file)) })
     }
     report.sources.push({ index, imagePath, imageSha256: hash(await fs.readFile(imagePath)), tracks, frequencies }); await save()
@@ -267,7 +244,7 @@ try {
         experiment.jobs.push(row)
         if (mode === 'baseline') await fs.rm(file); else await ctx.assets.delete(job.videoAssetId)
       }
-      experiment.pipelineProcessOverlap = overlap(intervals.slice(fromInterval)); experiment.taskOverlap = overlap([...ctx.events.entries()].filter(([id]) => final.jobs.some(job => job.id === id)).map(([jobId, event]) => ({ jobId, ...event })))
+      experiment.pipelineProcessOverlap = jobOverlap(intervals.slice(fromInterval)); experiment.taskOverlap = jobOverlap([...ctx.events.entries()].filter(([id]) => final.jobs.some(job => job.id === id)).map(([jobId, event]) => ({ jobId, ...event })))
       if (mode === 'parallel') { assert.ok(experiment.pipelineProcessOverlap.overlapMs > 0, 'No real tool overlap'); assert.ok(experiment.taskOverlap.peak <= 2, 'Global cap exceeded') }
       assert.deepEqual(experiment.resources.errors, [], 'Resource monitor failed')
       assert.ok(experiment.resources.samples > 0 && experiment.resources.observedToolPidCount > 0, 'No real media process resource samples')

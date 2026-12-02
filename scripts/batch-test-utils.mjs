@@ -1,14 +1,11 @@
-import { build } from 'esbuild'
 import { mkdtemp, mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import { createRequire } from 'node:module'
 import sharp from 'sharp'
+import { bundleEngine } from './bundle-engine.mjs'
 import { scratchRoot } from './video-test-utils.mjs'
 
 export async function loadBatchEngine(directory) {
-  const output = path.join(directory, 'batch-engine.cjs')
-  const sharpEntry = createRequire(import.meta.url).resolve('sharp')
-  await build({ stdin: { contents: `
+  return bundleEngine(path.join(directory, 'batch-engine.cjs'), `
     export * from './src/main/video/ffmpeg';
     export {LibraryStore} from './tests/fixtures/v31/main/storage/library';
     export {VideoBatchStore} from './tests/fixtures/v31/main/storage/video-batches';
@@ -20,9 +17,7 @@ export async function loadBatchEngine(directory) {
     export {calculateTimeline} from './src/shared/video-timeline';
     export {batchDraft} from './src/shared/batch-planner';
     export {hashMedia} from './src/main/storage/managed';
-  `, resolveDir: path.resolve('.') }, outfile: output, bundle: true, platform: 'node', format: 'cjs', target: 'node24',
-    alias: { sharp: sharpEntry }, external: [sharpEntry], logLevel: 'silent' })
-  return createRequire(import.meta.url)(output)
+  `)
 }
 export async function makeBatchFixture({ count = 60, seconds = 185, images = 3 } = {}) {
   const root = await mkdtemp(path.join(scratchRoot, 'yt-v3-batch '))

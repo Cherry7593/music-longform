@@ -30,7 +30,6 @@ for (const [key, valid] of Object.entries({ mode: ['all', 'baseline', 'one', 'co
 const threads = Number(args.threads ?? 2)
 if (!Number.isInteger(threads) || threads < 1 || threads > 8) throw new Error('--threads must be 1..8')
 
-const { build } = await import('esbuild')
 const fs = await import('node:fs/promises')
 const { writeFileSync } = await import('node:fs')
 const { createHash, randomUUID } = await import('node:crypto')
@@ -40,7 +39,8 @@ const { createRequire } = await import('node:module')
 const { AsyncLocalStorage } = await import('node:async_hooks')
 const { performance } = await import('node:perf_hooks')
 const { default: assert } = await import('node:assert/strict')
-const { default: sharp } = await import('sharp')
+const { bundleEngine } = await import('./bundle-engine.mjs')
+const { benchmarkFfmpegBase: base, corpusFrequencies, writeCorpusImage, corpusSongArgs, toneSampleArgs, amplitude, overlap, treeBytes, ffmpegToolStage } = await import('./harness-utils.mjs')
 const require = createRequire(import.meta.url)
 const childProcess = require('node:child_process')
 const parent = args.scratch ?? process.env.PI_SCRATCH_DIR ?? os.tmpdir()
@@ -52,15 +52,13 @@ console.log(`VIDEO_PERFORMANCE_DIR=${root}`)
 const workRoot = path.join(root, 'work'), sourceRoot = path.join(root, 'sources'), caches = path.join(root, 'caches')
 for (const directory of [workRoot, sourceRoot, caches]) await fs.mkdir(directory)
 const bundle = path.join(root, 'engine.cjs')
-await build({ stdin: { contents: "export * from './src/main/video/ffmpeg'; export * from './src/main/video/encoders'; export {renderMedia} from './src/main/video/pipeline'; export {renderMedia as baseline} from './tests/fixtures/video-pipeline-v31';", resolveDir: path.resolve('.') }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', target: 'node22', logLevel: 'silent' })
-const engine = require(bundle)
+const engine = await bundleEngine(bundle, "export * from './src/main/video/ffmpeg'; export * from './src/main/video/encoders'; export {renderMedia} from './src/main/video/pipeline'; export {renderMedia as baseline} from './tests/fixtures/video-pipeline-v31';", { target: 'node22', externalSharp: false })
 const controller = new AbortController()
 process.once('SIGINT', () => controller.abort())
 process.once('SIGTERM', () => controller.abort())
 const signal = controller.signal
 const tools = await engine.requireTools(process.env.FFMPEG_PATH)
 const identity = await engine.toolIdentity(tools, signal)
-const base = ['-hide_banner', '-nostdin', '-n', '-v', 'error', '-threads', '2', '-filter_threads', '2']
 const seconds = args.quick ? 6 : 1805, transition = args.quick ? 0.75 : 3, expected = seconds * 2 - transition
 const parameters = { initialized: true, durationMode: 'all', targetSeconds: 3600, transition: 'crossfade', transitionSeconds: transition, fadeInSeconds: 1, fadeOutSeconds: 1, normalize: false, fit: 'contain' }
 const sha = value => createHash('sha256').update(value).digest('hex')
@@ -75,7 +73,7 @@ const report = {
 }
 for (const file of ['src/main/video/pipeline.ts', 'src/main/video/ffmpeg.ts', 'src/main/video/encoders.ts', 'src/main/video/encoder-device.ts', 'tests/fixtures/video-pipeline-v31.ts']) report.codeHashes[file] = sha(await fs.readFile(file))
 report.harnessHashes = {}
-for (const file of ['scripts/video-performance.mjs', 'scripts/video-performance-monitor.ps1']) report.harnessHashes[file] = sha(await fs.readFile(file))
+for (const file of ['scripts/video-performance.mjs', 'scripts/video-performance-monitor.ps1', 'scripts/bundle-engine.mjs', 'scripts/harness-utils.mjs']) report.harnessHashes[file] = sha(await fs.readFile(file))
 let saveQueue = Promise.resolve()
 const save = () => { const json = JSON.stringify(report, null, 2); saveQueue = saveQueue.then(() => fs.writeFile(path.join(root, 'report.json'), json)); return saveQueue }
 await save()
@@ -88,13 +86,8 @@ recordPids()
 const originalSpawn = childProcess.spawn
 childProcess.spawn = function (file, argv, options) {
   const owner = context.getStore(), startMs = performance.now()
-  if (owner?.onToolStage && /ffmpeg(?:\.exe)?$/i.test(path.basename(file))) {
-    const output = path.basename(argv.at(-1) ?? '')
-    if (/^prepared-/.test(output)) owner.onToolStage('audio')
-    else if (/^(body-|join-|fade-|master\.wav)/.test(output)) owner.onToolStage('mix')
-    else if (output === 'video.partial.mp4') owner.onToolStage('encode')
-    else if (argv.includes('-xerror')) owner.onToolStage('validate')
-  }
+  const stage = owner?.onToolStage && /ffmpeg(?:\.exe)?$/i.test(path.basename(file)) ? ffmpegToolStage(argv) : undefined
+  if (stage) owner.onToolStage(stage)
   const child = originalSpawn.call(this, file, argv, options)
   if (owner && child.pid && /ff(?:mpeg|probe)(?:\.exe)?$/i.test(path.basename(file))) {
     heldPids.set(child.pid, { pid: child.pid }); recordPids()
@@ -107,32 +100,14 @@ childProcess.spawn = function (file, argv, options) {
   }
   return child
 }
-function overlap(items) {
-  const points = items.filter(i => i.endMs !== null).flatMap(i => [{ t: i.startMs, id: i.id, delta: 1 }, { t: i.endMs, id: i.id, delta: -1 }]).sort((a, b) => a.t - b.t || a.delta - b.delta)
-  let previous = points[0]?.t ?? 0, overlapMs = 0, peakActiveTasks = 0
-  const active = new Map()
-  for (const point of points) {
-    if (active.size >= 2) overlapMs += point.t - previous
-    const value = (active.get(point.id) ?? 0) + point.delta
-    if (value) active.set(point.id, value); else active.delete(point.id)
-    peakActiveTasks = Math.max(peakActiveTasks, active.size); previous = point.t
-  }
-  return { overlapMs, peakActiveTasks }
-}
-async function bytes(directory) {
-  let total = 0
-  for (const entry of await fs.readdir(directory, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isSymbolicLink()) continue
-    const file = path.join(directory, entry.name)
-    if (entry.isDirectory()) total += await bytes(file)
-    else total += (await fs.stat(file).catch(() => ({ size: 0 }))).size
-  }
-  return total
+function intervalOverlap(items) {
+  const { overlapMs, peak } = overlap(items.filter(i => i.endMs !== null).map(i => ({ id: i.id, start: i.startMs, end: i.endMs })))
+  return { overlapMs, peakActiveTasks: peak }
 }
 async function monitor() {
   const samples = [], errors = [], stopFile = path.join(root, `stop-${randomUUID()}`)
   let child, closed = Promise.resolve(), buffer = '', diskPeak = 0, diskSamples = 0, sampling = Promise.resolve()
-  const sampleDisk = () => { sampling = sampling.then(async () => { diskPeak = Math.max(diskPeak, await bytes(workRoot) + await bytes(caches)); diskSamples++ }); return sampling }
+  const sampleDisk = () => { sampling = sampling.then(async () => { diskPeak = Math.max(diskPeak, await treeBytes(workRoot) + await treeBytes(caches)); diskSamples++ }); return sampling }
   await sampleDisk()
   const timer = setInterval(sampleDisk, 750)
   if (process.platform === 'win32') {
@@ -164,11 +139,6 @@ async function frame(file, time, output) {
   return fs.readFile(output)
 }
 function difference(a, b) { assert.equal(a.length, b.length); return a.reduce((total, value, i) => total + Math.abs(value - b[i]), 0) / a.length }
-function amplitude(data, hz) {
-  let re = 0, im = 0
-  for (let i = 0; i < data.length / 4; i++) { const phase = 2 * Math.PI * hz * i / 48000, value = data.readFloatLE(i * 4); re += value * Math.cos(phase); im += value * Math.sin(phase) }
-  return Math.hypot(re, im) * 2 / (data.length / 4)
-}
 const pcmHashes = new Map()
 async function validate(result, fixture, taskDirectory, mode) {
   const info = await engine.probeMedia(tools, result.filePath, signal, true)
@@ -192,7 +162,7 @@ async function validate(result, fixture, taskDirectory, mode) {
   const order = []
   for (let i = 0; i < 2; i++) {
     const output = path.join(taskDirectory, `tone-${i}.f32`), time = i === 0 ? seconds / 2 : seconds - transition + seconds / 2
-    await engine.runTool(tools.ffmpeg, [...base, '-ss', String(time), '-i', result.filePath, '-t', '0.25', '-map', '0:a:0', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_f32le', '-f', 'f32le', output], { signal })
+    await engine.runTool(tools.ffmpeg, toneSampleArgs(result.filePath, time, output), { signal })
     const data = await fs.readFile(output), own = amplitude(data, fixture.frequencies[i]), other = amplitude(data, fixture.frequencies[1 - i])
     assert.ok(own > other * 10 && own > 0.01, 'whole-song order/tone mismatch'); order.push({ time, frequency: fixture.frequencies[i], own, other })
   }
@@ -209,11 +179,11 @@ try {
   // Fixed synthetic six-song corpus; no music loop/tempo stretch/silence or input trimming.
   for (let group = 0; group < 3; group++) {
     const imagePath = path.join(sourceRoot, `image-${group}.png`)
-    await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="${['#cc3366', '#3366cc', '#33aa66'][group]}"/><circle cx="180" cy="190" r="90" fill="#eeee99"/><path d="M300 70L570 400H340Z" fill="#333344"/></svg>`)).png().toFile(imagePath)
-    const tracks = [], frequencies = [220 + group * 220, 330 + group * 220]
+    await writeCorpusImage(imagePath, group)
+    const tracks = [], frequencies = corpusFrequencies(group)
     for (let index = 0; index < 2; index++) {
       const file = path.join(sourceRoot, `song-${group}-${index}.flac`)
-      await engine.runTool(tools.ffmpeg, [...base, '-f', 'lavfi', '-i', `sine=frequency=${frequencies[index]}:sample_rate=48000:duration=${seconds}`, '-ac', '2', '-c:a', 'flac', file], { signal })
+      await engine.runTool(tools.ffmpeg, corpusSongArgs(frequencies[index], seconds, file), { signal })
       tracks.push({ id: `00000000-0000-4000-8000-${String(group * 2 + index + 1).padStart(12, '0')}`, path: file, durationSeconds: (await engine.probeMedia(tools, file, signal)).durationSeconds, sha256: await engine.hashMedia(file, signal) })
     }
     const referenceFile = path.join(sourceRoot, `reference-${group}.rgb`)
@@ -297,8 +267,8 @@ try {
       finally { experiment.batchWallMs = performance.now() - batchStart; experiment.resources = await stopMonitor() }
       experiment.renderBatchWallMs = Math.max(...experiment.jobs.map(j => j.endMs ?? j.startMs)) - Math.min(...experiment.jobs.map(j => j.startMs))
       experiment.toolIntervals = intervals.filter(i => experiment.jobs.some(j => j.id === i.id))
-      experiment.realPipelineOverlap = overlap(experiment.toolIntervals.filter(i => i.phase === 'pipeline'))
-      experiment.taskOverlap = overlap(experiment.jobs.map(j => ({ id: j.id, startMs: j.startMs, endMs: j.endMs ?? null })))
+      experiment.realPipelineOverlap = intervalOverlap(experiment.toolIntervals.filter(i => i.phase === 'pipeline'))
+      experiment.taskOverlap = intervalOverlap(experiment.jobs.map(j => ({ id: j.id, startMs: j.startMs, endMs: j.endMs ?? null })))
       experiment.outputsPassed = !failed && experiment.jobs.length === fixtures.length
       experiment.resources.longToolsNotObserved = experiment.toolIntervals.filter(i => i.endMs - i.startMs >= 2000 && !experiment.resources.observedToolPids.includes(i.pid)).map(i => i.pid)
       experiment.measurementComplete = !experiment.resources.errors.length && !experiment.resources.longToolsNotObserved.length
