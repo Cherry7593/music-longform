@@ -135,7 +135,14 @@ describe('continuous rendering and one-shot CPU fallback', () => {
       if (signal?.aborted) throw new CancelledError()
       if (file === image) return { durationSeconds: 0, streams: [{ codec_type: 'video', codec_name: 'png', nb_read_frames: '1' }] }
       const audio = { codec_type: 'audio', codec_name: 'flac', sample_rate: '48000', channels: 2, duration: '2' }
-      if (file === source || file === path.join(directory, 'master.wav')) return { durationSeconds: 2, streams: [audio] }
+      const track = req.tracks.find(t => t.path === file)
+      if (track) return { durationSeconds: track.durationSeconds, streams: [{ ...audio, codec_name: path.extname(file) === '.mp3' ? 'mp3' : 'flac', duration: String(track.durationSeconds) }] }
+      const prepared = /^prepared-(\d+)\.wav$/.exec(path.basename(file))
+      if (prepared) {
+        const seconds = req.tracks[Number(prepared[1])].durationSeconds
+        return { durationSeconds: seconds, streams: [{ ...audio, codec_name: 'pcm_f32le', duration: String(seconds) }] }
+      }
+      if (file === path.join(directory, 'master.wav')) return { durationSeconds: 2, streams: [audio] }
       if (file !== path.join(directory, 'video.partial.mp4')) throw new Error(`Unexpected probe fixture: ${file}`)
       events.push(`probe:${activeEncoder}`)
       const fault = faults[activeEncoder]
@@ -147,8 +154,8 @@ describe('continuous rendering and one-shot CPU fallback', () => {
     vi.spyOn(ffmpeg, 'runTool').mockImplementation(async (_tool, args, options) => {
       if (options?.signal?.aborted) throw new CancelledError()
       const output = args.at(-1)!
-      if (output === path.join(directory, 'master.wav')) {
-        await writeFile(output, 'synthetic mixed master', { flag: 'wx' }); return { stdout: '', stderr: '' }
+      if (output === path.join(directory, 'master.wav') || /^(prepared|fade)-\d+\.wav$/.test(path.basename(output))) {
+        await writeFile(output, 'synthetic audio', { flag: 'wx' }); return { stdout: '', stderr: '' }
       }
       if (output === path.join(directory, 'video.partial.mp4')) {
         const codec = args[args.indexOf('-c:v') + 1]
@@ -190,6 +197,28 @@ describe('continuous rendering and one-shot CPU fallback', () => {
     }
   }
   function expectSelections(expected: string[]): void { expect(selection.mock.calls.map(call => call[1])).toEqual(expected) }
+
+  it.each(['flac', 'mp3'] as const)('fades only the adjoining edges when the second source is %s', async extension => {
+    const second = { id: randomUUID(), path: path.join(req.taskDirectory, `second.${extension}`), durationSeconds: 0.75 }
+    await writeFile(second.path, 'second audio fixture')
+    req.tracks[0].durationSeconds = 1.25; req.tracks.push(second); req.draft.audioIds.push(second.id)
+    req.draft.transition = 'fade'; req.draft.transitionSeconds = 0.5
+    const result = await renderMedia(req)
+    const direct = extension === 'flac'
+    expect(result.metrics?.audioPath).toBe(direct ? 'bounded-direct' : 'prepared-segments')
+    const graph = (name: string) => readFile(path.join(req.taskDirectory, `${name}.filter.txt`), 'utf8')
+    const edges = direct ? (await graph('master')).split(';').slice(0, 2) : await Promise.all([graph('fade-0'), graph('fade-1')])
+    expect(edges.map(edge => edge.match(/afade=[^,;[]+/g))).toEqual([
+      ['afade=t=out:st=0.75000000:d=0.50000000:curve=qsin'], ['afade=t=in:st=0:d=0.50000000:curve=qsin']
+    ])
+  })
+
+  it('rejects publication if the music changed after its initial fingerprint', async () => {
+    vi.mocked(encoders.toolIdentity).mockImplementationOnce(async () => {
+      await writeFile(req.tracks[0].path, 'edited during render'); return 'synthetic tool'
+    })
+    await expect(renderMedia(req)).rejects.toThrow('音乐素材发生变化')
+  })
 
   it.each([true, false])('ignores legacy staticVideo=%s and even a nonlocal cacheDirectory without a cache fallback', async staticVideo => {
     const performance = { threads: 2, encoder: 'cpu' as const, staticVideo, cacheDirectory: 'https://fake.invalid/cache' }

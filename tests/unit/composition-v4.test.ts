@@ -234,3 +234,61 @@ describe('V4 composition execution, publication and recovery', () => {
     } finally { await service.shutdown() }
   })
 })
+
+describe('composition queue scheduling boundary', () => {
+  it('pause keeps pool-blocked work pending while the active job finishes, then continue resumes it', async () => {
+    const f = await fixture(1), batch = await f.start(2), [first, second] = batch.jobs
+    const active = await f.entered(first.id)
+    await vi.waitFor(() => expect(db.get('executions', batch.id).jobs[1]).toMatchObject({ status: 'blocked', detail: expect.stringContaining('全局任务名额') }), { timeout: 5000 })
+    expect(queue.queuedIds()).toEqual([...first.group.audioIds, first.group.imageId, ...second.group.audioIds, second.group.imageId])
+    await queue.pause(batch.id)
+    // pause() signals unstarted work without awaiting its persisted settlement.
+    await vi.waitFor(() => expect(db.get('executions', batch.id)).toMatchObject({ state: 'pausing', jobs: [{ status: 'encoding' }, { status: 'pending', detail: '尚未启动，队列已暂停', attempts: [] }] }))
+    await expect(queue.continue(batch.id)).rejects.toThrow('请先等待')
+    active.finish(); await queue.idle()
+    expect(db.get('executions', batch.id)).toMatchObject({ state: 'paused', message: '当前任务已结束，余下任务暂停', jobs: [{ status: 'succeeded' }, { status: 'pending' }] })
+    expect(f.render).toHaveBeenCalledTimes(1)
+    await queue.continue(batch.id); (await f.entered(second.id)).finish(); await queue.idle()
+    expect(db.get('executions', batch.id).state).toBe('completed')
+    expect(queue.busy).toBe(false); expect(queue.queuedIds()).toEqual([]); expect(f.pins.size).toBe(0); expect(f.errors).toEqual([])
+  })
+
+  it('cancelling a job before it starts never renders it or records an attempt', async () => {
+    const f = await fixture(1), batch = await f.start(2), [first, second] = batch.jobs
+    const active = await f.entered(first.id)
+    await vi.waitFor(() => expect(f.pool.queued).toBe(1))
+    await expect(queue.cancelJob(randomUUID(), second.id)).rejects.toThrow('任务不属于所选批次')
+    await queue.cancelJob(batch.id, second.id)
+    expect(db.get('executions', batch.id).jobs[1]).toMatchObject({ status: 'cancelled', attempts: [], finishedAt: expect.any(String) })
+    expect(active.request.signal.aborted).toBe(false)
+    active.finish(); await queue.idle()
+    expect(f.render).toHaveBeenCalledTimes(1)
+    expect(db.get('executions', batch.id)).toMatchObject({ state: 'partial', jobs: [{ status: 'succeeded' }, { status: 'cancelled' }] })
+    await expect(queue.cancelJob(batch.id, randomUUID())).rejects.toThrow('视频任务不存在')
+  })
+
+  it('start is idempotent per plan and does not launch work once shut down', async () => {
+    const f = await fixture(), batch = await f.start()
+    await f.entered(batch.jobs[0].id)
+    const plan = db.get('executions', batch.id).planId
+    expect((await queue.start(batch.projectId, plan)).id).toBe(batch.id)
+    await expect(queue.start(randomUUID(), plan)).rejects.toThrow('计划不属于当前项目')
+    await queue.shutdown()
+    expect(queue.busy).toBe(false)
+    await expect(queue.continue(batch.id)).rejects.toThrow('软件正在关闭')
+    const later = await f.start()
+    expect(db.get('executions', later.id).jobs.map(job => job.status)).toEqual(['pending'])
+    expect(f.render).toHaveBeenCalledTimes(1); expect(queue.busy).toBe(false)
+  })
+
+  it('recovery closes interrupted attempts and pauses the batch without relaunching it', async () => {
+    const f = await fixture(), batch = await f.start()
+    ;(await f.entered(batch.jobs[0].id)).fail(new Error('isolated failure')); await queue.idle()
+    await db.update('executions', batch.id, value => { value.state = 'running'; value.jobs[0].status = 'encoding'; delete value.jobs[0].attempts[0].finishedAt })
+    await queue.recover()
+    const saved = db.get('executions', batch.id)
+    expect(saved).toMatchObject({ state: 'paused', message: '重启后队列暂停，请确认后继续未成功项', jobs: [{ status: 'interrupted', progress: undefined, detail: '上次合成中断；原诊断保留，未自动重跑' }] })
+    expect(saved.jobs[0].attempts[0].finishedAt).toEqual(expect.any(String))
+    expect(f.render).toHaveBeenCalledTimes(1); expect(queue.busy).toBe(false)
+  })
+})

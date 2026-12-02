@@ -21,7 +21,12 @@ interface Dependencies {
   db: WorkbenchDB; assets: AssetStore; diagnostics: DiagnosticStore; publications: PublicationStore; pool: ResourcePool
   render?: typeof renderMedia; onError?: (message: string) => void
 }
-interface Scheduled { batchId: string; jobId: string; controller: AbortController; done: Promise<void>; started: boolean; reason?: 'pause' | 'cancel' | 'shutdown' }
+interface JobRef { batchId: string; jobId: string }
+interface Scheduled extends JobRef { controller: AbortController; done: Promise<void>; started: boolean; reason?: 'pause' | 'cancel' | 'shutdown' }
+const WAITING: ReadonlySet<RenderJob['status']> = new Set(['pending', 'blocked'])
+/** Close the latest attempt if it is still open; finished attempts keep their original timestamp. */
+function closeAttempt(job: RenderJob): void { const attempt = job.attempts.at(-1); if (attempt && !attempt.finishedAt) attempt.finishedAt = now() }
+function stop(task: Scheduled, reason: NonNullable<Scheduled['reason']>): void { task.reason = reason; task.controller.abort() }
 export class CompositionQueue {
   private plans = new Map<string, { projectId: string; revision: number; plan: BatchPlan }>()
   private scheduled = new Map<string, Scheduled>()
@@ -33,7 +38,7 @@ export class CompositionQueue {
   async idle(): Promise<void> { while (this.scheduled.size) await Promise.allSettled([...this.scheduled.values()].map(value => value.done)) }
   async shutdown(): Promise<void> {
     this.closing = true
-    for (const item of this.scheduled.values()) { item.reason = 'shutdown'; item.controller.abort() }
+    for (const item of this.scheduled.values()) stop(item, 'shutdown')
     this.deps.pool.close(); await this.idle()
   }
   private project(id: string) {
@@ -107,7 +112,7 @@ export class CompositionQueue {
   private launch(): void {
     if (this.closing) return
     for (const batch of this.deps.db.list('executions').filter(item => item.state === 'running')) {
-      for (const job of batch.jobs.filter(item => ['pending', 'blocked'].includes(item.status))) {
+      for (const job of batch.jobs.filter(item => WAITING.has(item.status))) {
         if (this.scheduled.has(job.id)) continue
         const task: Scheduled = { batchId: batch.id, jobId: job.id, controller: new AbortController(), done: Promise.resolve(), started: false }
         this.scheduled.set(job.id, task)
@@ -118,14 +123,14 @@ export class CompositionQueue {
       }
     }
   }
-  private async mutateJob(task: Scheduled, update: (job: RenderJob) => void): Promise<void> {
+  private async mutateJob(task: JobRef, update: (job: RenderJob) => void): Promise<void> {
     await this.deps.db.update('executions', task.batchId, batch => { const job = batch.jobs.find(value => value.id === task.jobId); if (!job) throw new AppError('执行任务不存在'); update(job); batch.updatedAt = now() })
   }
-  private async succeeded(task: Scheduled, receipt: PublicationV2): Promise<void> {
+  private async succeeded(task: JobRef, receipt: PublicationV2): Promise<void> {
     let assetId = receipt.assetId
     try { assetId = (await this.deps.assets.get(assetId)).id } catch { /* The successful publication still exists in history, even if deleted later. */ }
     await this.mutateJob(task, job => { Object.assign(job, { status: 'succeeded', progress: 100, finishedAt: receipt.finishedAt, videoAssetId: assetId, durationSeconds: receipt.durationSeconds,
-      detail: '成片已发布、入库及记账', error: undefined }); const attempt = job.attempts.at(-1); if (attempt && !attempt.finishedAt) attempt.finishedAt = now() })
+      detail: '成片已发布、入库及记账', error: undefined }); closeAttempt(job) })
   }
   private async run(task: Scheduled): Promise<void> {
     const batch = this.deps.db.get('executions', task.batchId), job = batch.jobs.find(value => value.id === task.jobId)!
@@ -136,11 +141,15 @@ export class CompositionQueue {
     let published = false, diagnosticsSaved = true, writes = Promise.resolve(), writeFailure: unknown, lastUpdate = 0, lastDetail = ''
     const recordTiming = () => { const elapsedMs = performance.now() - stageAt; const existing = timings.find(value => value.stage === stage); if (existing) existing.elapsedMs += elapsedMs; else timings.push({ stage, elapsedMs }); stageAt = performance.now() }
     const enter = (next: string) => { recordTiming(); stage = next }
+    // Serialized observer writes; a failed save aborts this render and is reported instead of its result.
+    const persist = (change: (job: RenderJob) => void) => { writes = writes.then(() => this.mutateJob(task, change)).catch(error => { writeFailure = error; controller.abort() }) }
     const update = (progress: RenderProgress) => {
       if (controller.signal.aborted || (progress.detail === lastDetail && Date.now() - lastUpdate < 700)) return
       lastUpdate = Date.now(); lastDetail = progress.detail
-      writes = writes.then(() => this.mutateJob(task, current => { if (current.status === 'succeeded') return; current.status = progress.status; current.detail = progress.detail; current.progress = progress.progress === undefined ? undefined : Math.min(99, progress.progress * 100) })).catch(error => { writeFailure = error; controller.abort() })
+      persist(current => { if (current.status === 'succeeded') return; current.status = progress.status; current.detail = progress.detail; current.progress = progress.progress === undefined ? undefined : Math.min(99, progress.progress * 100) })
     }
+    const verifyAsset = (id: string) => { const snapshot = snapshotMap.get(id)!; assetId = id; assetName = snapshot.name; return this.verify(snapshot) }
+    const saveDiagnostic = (error: unknown) => this.deps.diagnostics.save(writeFailure ?? error, { taskId: job.id, attemptId, stage, assetId, assetName, toolVersion })
     try {
       const receipt = await this.deps.publications.reconcile(job.id)
       if (receipt) { await this.succeeded(task, receipt); return }
@@ -151,7 +160,7 @@ export class CompositionQueue {
       // Reserve continuous video + AAC, including faststart's second copy and the pipeline's 20% headroom.
       lease = await this.deps.pool.acquire(job.id, { root, diskBytes: Math.ceil(seconds * (48000 * 2 * 4 * 3 + (8000000 + 192000) / 8 * 2) * 1.2 + 512 * 1024 ** 2), memoryBytes: 512 * 1024 ** 2, gpu: options.encoder !== 'cpu' }, controller.signal, detail => {
         if (detail === lastDetail) return; lastDetail = detail
-        writes = writes.then(() => this.mutateJob(task, current => { if (!task.started) { current.status = 'blocked'; current.detail = detail; current.progress = undefined } })).catch(error => { writeFailure = error; controller.abort() })
+        persist(current => { if (!task.started) { current.status = 'blocked'; current.detail = detail; current.progress = undefined } })
       })
       if (controller.signal.aborted) throw new CancelledError()
       task.started = true; startedAt = performance.now(); stageAt = startedAt
@@ -162,9 +171,8 @@ export class CompositionQueue {
       toolVersion = status.version
       enter('probe')
       const tracks = []
-      for (const id of job.group.audioIds) { if (controller.signal.aborted) throw new CancelledError(); assetId = id; assetName = snapshotMap.get(id)!.name; const media = await this.verify(snapshotMap.get(id)!); tracks.push({ id, path: media.path, durationSeconds: media.asset.durationSeconds! }) }
-      assetId = job.group.imageId; assetName = snapshotMap.get(assetId)!.name
-      const image = await this.verify(snapshotMap.get(assetId)!)
+      for (const id of job.group.audioIds) { if (controller.signal.aborted) throw new CancelledError(); const media = await verifyAsset(id); tracks.push({ id, path: media.path, durationSeconds: media.asset.durationSeconds! }) }
+      const image = await verifyAsset(job.group.imageId)
       assetId = undefined; assetName = undefined
       await cleanupWork(root, 'video', job.id); work = await workDirectory(root, 'video', job.id, true)
       const output = await (this.deps.render ?? renderMedia)({ tools, tracks, imagePath: image.path, draft: batchDraft(batch.plan.request, batch.plan.groups[job.index]),
@@ -173,7 +181,7 @@ export class CompositionQueue {
       await writes; if (writeFailure) throw writeFailure
       if (controller.signal.aborted) throw new CancelledError()
       enter('validate')
-      for (const id of [...job.group.audioIds, job.group.imageId]) { assetId = id; assetName = snapshotMap.get(id)!.name; await this.verify(snapshotMap.get(id)!) }
+      for (const id of [...job.group.audioIds, job.group.imageId]) await verifyAsset(id)
       assetId = undefined; assetName = undefined
       enter('publish')
       await this.mutateJob(task, current => { current.status = 'publishing'; current.detail = '安全发布、登记视频资产与使用关系'; current.progress = 99 })
@@ -198,19 +206,19 @@ export class CompositionQueue {
         else if (task.reason === 'cancel') await this.mutateJob(task, current => { current.status = 'cancelled'; current.detail = '启动前已取消'; current.finishedAt = now() })
         else {
           await this.mutateJob(task, current => { current.attempts.push({ id: attemptId, startedAt: now() }); current.startedAt = now() })
-          const diagnostic = await this.deps.diagnostics.save(writeFailure ?? error, { taskId: job.id, attemptId, stage, assetId, assetName, toolVersion })
+          const diagnostic = await saveDiagnostic(error)
           await this.mutateJob(task, current => { current.status = 'failed'; current.error = diagnostic.message; current.detail = diagnostic.suggestion; current.attempts.at(-1)!.diagnosticId = diagnostic.id; current.attempts.at(-1)!.finishedAt = now() })
         }
       } else if (controller.signal.aborted && !writeFailure && !published) {
         await this.mutateJob(task, current => { current.status = this.closing ? 'interrupted' : 'cancelled'; current.detail = this.closing ? '关闭中断，需手动继续' : '此任务已取消，其他任务不受影响'; current.progress = undefined; current.finishedAt = now(); current.attempts.at(-1)!.finishedAt = now() })
       } else {
         try {
-          const diagnostic = await this.deps.diagnostics.save(writeFailure ?? error, { taskId: job.id, attemptId, stage, assetId, assetName, toolVersion })
+          const diagnostic = await saveDiagnostic(error)
           await this.mutateJob(task, current => {
             current.status = published ? 'interrupted' : 'failed'; current.error = diagnostic.message; current.detail = published ? '成片已发布，等待登记对账，不重新渲染' : diagnostic.suggestion; current.progress = undefined; current.finishedAt = now()
             Object.assign(current.attempts.find(item => item.id === attemptId)!, { finishedAt: now(), diagnosticId: diagnostic.id, stages: [...timings, { stage, elapsedMs: performance.now() - stageAt }], elapsedMs: performance.now() - startedAt })
           })
-          if (['disk-space', 'tool-missing', 'unsupported'].includes(diagnostic.category)) await this.pauseRelated(batch.id, diagnostic.message)
+          if (['disk-space', 'tool-missing', 'unsupported'].includes(diagnostic.category)) await this.pauseRelated(diagnostic.message)
         } catch (saveError) { diagnosticsSaved = false; throw saveError }
       }
     } finally {
@@ -223,17 +231,17 @@ export class CompositionQueue {
       if (batch.jobs.every(job => job.status === 'succeeded')) { batch.state = 'completed'; batch.message = '全部成片已发布'; return }
       if (batch.state === 'cancelled') return
       const running = batch.jobs.some(job => RENDER_ACTIVE.has(job.status))
-      const waiting = batch.jobs.some(job => ['pending', 'blocked'].includes(job.status))
+      const waiting = batch.jobs.some(job => WAITING.has(job.status))
       if (batch.state === 'pausing' && !running) { batch.state = 'paused'; batch.message = '当前任务已结束，余下任务暂停'; return }
       if (batch.state === 'running' && !running && !waiting) { batch.state = 'partial'; batch.message = '执行结束，部分任务未成功；成功成片不会重跑。' }
     })
   }
   async pause(id: string): Promise<void> {
     await this.deps.db.update('executions', id, batch => { if (batch.state === 'running') { batch.state = 'pausing'; batch.message = '完成正在执行的视频后暂停，尚未启动的任务等待'; } })
-    for (const task of this.scheduled.values()) if (task.batchId === id && !task.started) { task.reason = 'pause'; task.controller.abort() }
+    for (const task of this.scheduled.values()) if (task.batchId === id && !task.started) stop(task, 'pause')
     await this.settle(id)
   }
-  private async pauseRelated(_id: string, reason: string): Promise<void> {
+  private async pauseRelated(reason: string): Promise<void> {
     // This app has one output root and one tool configuration: pause waiting work sharing them.
     for (const batch of this.deps.db.list('executions').filter(item => item.state === 'running')) {
       await this.pause(batch.id)
@@ -254,7 +262,7 @@ export class CompositionQueue {
   async cancelJob(batchId: string, jobId: string): Promise<void> {
     const task = this.scheduled.get(jobId)
     if (task && task.batchId !== batchId) throw new AppError('任务不属于所选批次')
-    if (task) { task.reason = 'cancel'; task.controller.abort() }
+    if (task) stop(task, 'cancel')
     await this.deps.db.update('executions', batchId, batch => {
       const job = batch.jobs.find(value => value.id === jobId); if (!job) throw new AppError('视频任务不存在')
       if (!RENDER_ACTIVE.has(job.status) && job.status !== 'succeeded') { job.status = 'cancelled'; job.detail = '已取消，成功成片和其他任务保留'; job.finishedAt = now() }
@@ -264,7 +272,8 @@ export class CompositionQueue {
   async cancel(id: string): Promise<void> {
     await this.deps.db.update('executions', id, batch => { if (batch.state !== 'completed') batch.state = 'cancelled' })
     const jobs = this.deps.db.get('executions', id).jobs.filter(job => job.status !== 'succeeded')
-    for (const job of jobs) { const task = this.scheduled.get(job.id); if (task) { task.reason = 'cancel'; task.controller.abort() } }
+    // Signal every active task before any per-job wait below.
+    for (const job of jobs) { const task = this.scheduled.get(job.id); if (task) stop(task, 'cancel') }
     await Promise.all(jobs.map(job => this.cancelJob(id, job.id)))
   }
   async cancelProject(id: string): Promise<void> { await Promise.all(this.deps.db.list('executions').filter(value => value.projectId === id).map(batch => this.cancel(batch.id))) }
@@ -273,10 +282,10 @@ export class CompositionQueue {
       for (const job of batch.jobs) {
         if (job.status === 'succeeded') continue
         const receipt = await this.deps.publications.reconcile(job.id).catch(() => undefined)
-        if (receipt) await this.succeeded({ batchId: batch.id, jobId: job.id, started: false, controller: new AbortController(), done: Promise.resolve() }, receipt)
+        if (receipt) await this.succeeded({ batchId: batch.id, jobId: job.id }, receipt)
       }
       await this.deps.db.update('executions', batch.id, current => {
-        for (const job of current.jobs) if (RENDER_ACTIVE.has(job.status)) { job.status = 'interrupted'; job.progress = undefined; job.detail = '上次合成中断；原诊断保留，未自动重跑'; const attempt = job.attempts.at(-1); if (attempt && !attempt.finishedAt) attempt.finishedAt = now() }
+        for (const job of current.jobs) if (RENDER_ACTIVE.has(job.status)) { job.status = 'interrupted'; job.progress = undefined; job.detail = '上次合成中断；原诊断保留，未自动重跑'; closeAttempt(job) }
         if (current.jobs.every(job => job.status === 'succeeded')) current.state = 'completed'
         else if (current.state !== 'cancelled') { current.state = 'paused'; current.message = '重启后队列暂停，请确认后继续未成功项' }
       })

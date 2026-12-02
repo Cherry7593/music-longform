@@ -26,15 +26,31 @@ export interface RenderRequest {
   performance?: { threads: number; encoder: 'auto' | 'cpu' | 'nvenc' | 'qsv' }
 }
 
+type RenderOutput = { filePath: string; durationSeconds: number; timeline: VideoTimeline }
+type RenderContext = { assetId?: string; toolVersion?: string }
+
 const RATE = 48000
 const PCM_BYTES_PER_SECOND = RATE * 2 * 4 // float WAV avoids intermediate clipping/quantization
-const base = ['-hide_banner', '-nostdin', '-n', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1', '-threads', '2', '-filter_threads', '2', '-filter_complex_threads', '2']
-const toolBase = (req: RenderRequest): string[] => base.map((value, index) => value === '2' && base[index - 1].includes('threads') ? String(req.performance?.threads ?? 2) : value)
+const toolBase = (threads = 2): string[] => ['-hide_banner', '-nostdin', '-n', '-loglevel', 'warning', '-nostats', '-progress', 'pipe:1',
+  ...['-threads', '-filter_threads', '-filter_complex_threads'].flatMap(flag => [flag, String(threads)])]
 const input = (file: string): string[] => ['-protocol_whitelist', 'file,pipe', '-i', file]
 const pcm = ['-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', '-rf64', 'auto', '-map_metadata', '-1']
 const decimal = (seconds: number): string => seconds.toFixed(8)
 const samples = (seconds: number): number => Math.round(seconds * RATE)
+const share = (seconds: number, total: number): number => Math.min(1, seconds / total)
 const standardize = 'aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'
+const fadeIn = (seconds: number): string => `afade=t=in:st=0:d=${decimal(seconds)}:curve=qsin`
+const fadeOut = (start: number, seconds: number): string => `afade=t=out:st=${decimal(start)}:d=${decimal(seconds)}:curve=qsin`
+const usedTracks = (timeline: VideoTimeline): number => timeline.tracks.filter(track => track.usedSeconds > 0).length
+/** Per-track transition fades: no fade-in on the first track, no fade-out on the last. */
+const edgeFades = (index: number, count: number, seconds: number, d: number): string[] =>
+  [...(index > 0 ? [fadeIn(d)] : []), ...(index < count - 1 ? [fadeOut(seconds - d, d)] : [])]
+/** Shared master tail for both audio paths: program fades, then the anti-clipping limiter. */
+const masterTail = (draft: VideoDraft, outputSeconds: number): string[] => [
+  ...(draft.fadeInSeconds > 0 ? [fadeIn(draft.fadeInSeconds)] : []),
+  ...(draft.fadeOutSeconds > 0 ? [fadeOut(outputSeconds - draft.fadeOutSeconds, draft.fadeOutSeconds)] : []),
+  'alimiter=limit=0.89125094:level=false:latency=true', 'asetpts=N/SR/TB'
+]
 
 function checkAbort(req: RenderRequest): void { if (req.signal.aborted) throw new CancelledError() }
 function usable(timeline: VideoTimeline, minimum = 0): void {
@@ -78,7 +94,7 @@ async function preflightSpace(req: RenderRequest, timeline: VideoTimeline, direc
 /** Full-source two-pass EBU R128, including stereo conversion in both passes. */
 async function loudnessFilter(req: RenderRequest, track: RenderTrack, progress: (seconds: number) => void): Promise<string> {
   const analysis = await runTool(req.tools.ffmpeg, [
-    ...toolBase(req), '-loglevel', 'info', ...input(track.path), '-map', '0:a:0', '-vn', '-sn', '-dn',
+    ...toolBase(req.performance?.threads), '-loglevel', 'info', ...input(track.path), '-map', '0:a:0', '-vn', '-sn', '-dn',
     '-af', `${standardize},loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json`, '-f', 'null', '-'
   ], { signal: req.signal, onProgress: progress })
   const blocks = analysis.stderr.match(/\{[^{}]*"input_i"[^{}]*\}/g)
@@ -99,16 +115,16 @@ async function loudnessFilter(req: RenderRequest, track: RenderTrack, progress: 
  * A bounded-input, disjoint-segment graph keeps crossfades O(total audio), not O(n²) full-prefix joins.
  * Both preview and video consume the SAME full, trimmed/faded/limited master audio.
  */
-export async function renderMedia(req: RenderRequest): Promise<{ filePath: string; durationSeconds: number; timeline: VideoTimeline; metrics?: RenderMetrics }> {
+export async function renderMedia(req: RenderRequest): Promise<RenderOutput & { metrics?: RenderMetrics }> {
   const clock = new RenderClock(req.onStage)
-  const context: { assetId?: string; toolVersion?: string } = {}
+  const context: RenderContext = {}
   try {
     const result = await renderAttempt(req, clock, context)
     return { ...result, metrics: clock.finish() }
   } catch (error) { throw withDiagnostic(error, { ...context, stage: clock.stage, encoder: clock.metrics.encoder }) }
 }
 
-async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { assetId?: string; toolVersion?: string }): Promise<{ filePath: string; durationSeconds: number; timeline: VideoTimeline }> {
+async function renderAttempt(req: RenderRequest, clock: RenderClock, context: RenderContext): Promise<RenderOutput> {
   checkAbort(req)
   const parsed = videoDraftSchema.safeParse(req.draft)
   if (!parsed.success || !['video', 'preview'].includes(req.kind)) throw new AppError('视频合成参数无效，请重新检查设置。')
@@ -118,7 +134,7 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
   if (req.performance && (!Number.isInteger(req.performance.threads) || req.performance.threads < 1 || req.performance.threads > 16
     || !['auto', 'cpu', 'nvenc', 'qsv'].includes(req.performance.encoder))) throw new AppError('视频性能参数无效。')
   req = { ...req, tools: { ...req.tools }, draft: parsed.data, tracks: req.tracks.map(track => ({ ...track })), performance: req.performance ? { ...req.performance } : undefined }
-  const base = toolBase(req)
+  const base = toolBase(req.performance?.threads)
   const threads = req.performance?.threads ?? 4
   const draft = req.draft
   if (!req.tracks.length || req.tracks.length > 100 || new Set(req.tracks.map(track => track.id)).size !== req.tracks.length
@@ -161,8 +177,11 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
   context.assetId = undefined
   // Legacy preview/target and normalization retain the bounded prepared-segment engine.
   if (req.kind === 'preview') await preflightSpace(req, timeline)
+  // Every input is fingerprinted before use and re-checked before the caller may publish.
+  const inputs = [...sources.map(source => ({ id: source.id, path: source.path, changed: '合成过程中音乐素材发生变化，已阻止发布。' })),
+    ...(req.imagePath && req.kind === 'video' ? [{ id: draft.imageId, path: req.imagePath, changed: '合成过程中图片素材发生变化，已阻止发布。' }] : [])]
   const sourceHashes = new Map<string, string>()
-  for (const source of [...sources, ...(req.imagePath && req.kind === 'video' ? [{ id: draft.imageId, path: req.imagePath }] : [])]) {
+  for (const source of inputs) {
     context.assetId = source.id
     sourceHashes.set(source.path, await hashMedia(source.path, req.signal))
   }
@@ -200,14 +219,13 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     return ['-/filter_complex', script, '-map', '[out]']
   }
   const master = file('master.wav')
-  const finish = draft.durationMode === 'all' ? ['asetpts=N/SR/TB'] : [`atrim=end_sample=${samples(timeline.outputSeconds)}`, 'asetpts=N/SR/TB']
+  // The target trim is fixed by the pre-mix timeline; program fades use the final timeline.
+  const trim = draft.durationMode === 'all' ? ['asetpts=N/SR/TB'] : [`atrim=end_sample=${samples(timeline.outputSeconds)}`, 'asetpts=N/SR/TB']
   // Direct path uses only sample-exact lossless 48 kHz inputs, at most four open streams.
   if (directAudio) {
     const filters: string[] = []
     for (let index = 0; index < sources.length; index++) {
-      const fades: string[] = []
-      if (draft.transition === 'fade' && index > 0) fades.push(`afade=t=in:st=0:d=${decimal(draft.transitionSeconds)}:curve=qsin`)
-      if (draft.transition === 'fade' && index < sources.length - 1) fades.push(`afade=t=out:st=${decimal(sources[index].durationSeconds - draft.transitionSeconds)}:d=${decimal(draft.transitionSeconds)}:curve=qsin`)
+      const fades = draft.transition === 'fade' ? edgeFades(index, sources.length, sources[index].durationSeconds, draft.transitionSeconds) : []
       filters.push(`[${index}:a:0]${standardize},asetpts=N/SR/TB${fades.length ? ',' + fades.join(',') : ''}[a${index}]`)
     }
     let joined = 'a0'
@@ -217,22 +235,19 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
         joined = `j${index}`
       }
     } else if (sources.length > 1) { filters.push(`${sources.map((_, i) => `[a${i}]`).join('')}concat=n=${sources.length}:v=0:a=1[joined]`); joined = 'joined' }
-    if (draft.fadeInSeconds > 0) finish.push(`afade=t=in:st=0:d=${decimal(draft.fadeInSeconds)}:curve=qsin`)
-    if (draft.fadeOutSeconds > 0) finish.push(`afade=t=out:st=${decimal(timeline.outputSeconds - draft.fadeOutSeconds)}:d=${decimal(draft.fadeOutSeconds)}:curve=qsin`)
-    finish.push('alimiter=limit=0.89125094:level=false:latency=true', 'asetpts=N/SR/TB')
-    filters.push(`[${joined}]${finish.join(',')}[out]`)
+    filters.push(`[${joined}]${[...trim, ...masterTail(draft, timeline.outputSeconds)].join(',')}[out]`)
     clock.enter('mix')
     await runTool(req.tools.ffmpeg, [...base, ...sources.flatMap(source => input(source.path)), ...await graph('master', filters.join(';')), ...pcm, master], {
-      signal: req.signal, onProgress: seconds => notify('mixing', 0.05 + 0.55 * Math.min(1, seconds / timeline.outputSeconds), '有界整曲直接混音（不写重复预处理及分段 WAV）')
+      signal: req.signal, onProgress: seconds => notify('mixing', 0.05 + 0.55 * share(seconds, timeline.outputSeconds), '有界整曲直接混音（不写重复预处理及分段 WAV）')
     })
   } else {
   const prepared: Array<RenderTrack & { name: string }> = []
   for (let index = 0; index < sources.length; index++) {
     if (timeline.tracks[index].usedSeconds <= 0) break
     const source = sources[index]
-    context.assetId = sources[index].id
-    const count = timeline.tracks.filter(track => track.usedSeconds > 0).length
-    const progress = (pass: number, seconds: number): void => notify('processing', 0.05 + 0.35 * (index + (pass + Math.min(1, seconds / source.durationSeconds)) / (draft.normalize ? 2 : 1)) / count, `处理第 ${index + 1} / ${count} 首音乐${draft.normalize ? '（完整曲目两遍响度均衡）' : ''}`)
+    context.assetId = source.id
+    const count = usedTracks(timeline)
+    const progress = (pass: number, seconds: number): void => notify('processing', 0.05 + 0.35 * (index + (pass + share(seconds, source.durationSeconds)) / (draft.normalize ? 2 : 1)) / count, `处理第 ${index + 1} / ${count} 首音乐${draft.normalize ? '（完整曲目两遍响度均衡）' : ''}`)
     progress(0, 0)
     const loudness = draft.normalize ? await loudnessFilter(req, source, seconds => progress(0, seconds)) : ''
     const name = numbered('prepared', index)
@@ -244,10 +259,9 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     const audio = info.streams.find(stream => stream.codec_type === 'audio')
     if (!audio || audio.sample_rate !== '48000' || audio.channels !== 2 || info.durationSeconds <= 0) throw new AppError('预处理音乐的采样率、声道或时长校验失败。')
     prepared.push({ ...source, name, path: file(name), durationSeconds: info.durationSeconds })
-    const previousUsed = timeline.tracks.filter(track => track.usedSeconds > 0).length
     timeline = calculateTimeline(draft, sources.map((track, i) => prepared[i] ?? track))
     usable(timeline, req.minimumSeconds) // Recheck full decoded durations, never trim to the minimum.
-    if (timeline.tracks.filter(track => track.usedSeconds > 0).length > previousUsed) await preflightSpace(req, timeline)
+    if (usedTracks(timeline) > count) await preflightSpace(req, timeline)
   }
   if (req.kind === 'preview') previewWindow(req, timeline)
   context.assetId = undefined
@@ -259,14 +273,12 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     checkAbort(req)
     const track = used[index]
     const detail = `拼接第 ${index + 1} / ${used.length} 首音乐`
-    const onProgress = (seconds: number): void => notify('mixing', 0.40 + 0.12 * (index + Math.min(1, seconds / track.durationSeconds)) / used.length, detail)
+    const onProgress = (seconds: number): void => notify('mixing', 0.40 + 0.12 * (index + share(seconds, track.durationSeconds)) / used.length, detail)
     onProgress(0)
     if (draft.transition === 'cut') { parts.push(track.name); continue }
     if (draft.transition === 'fade') {
-      const fades: string[] = []
-      if (index > 0) fades.push(`afade=t=in:st=0:d=${decimal(d)}:curve=qsin`)
-      // Retain an outgoing fade even when the target ends before the next (unused) track starts.
-      if (index < sources.length - 1) fades.push(`afade=t=out:st=${decimal(track.durationSeconds - d)}:d=${decimal(d)}:curve=qsin`)
+      // Count all sources: retain an outgoing fade even when the target ends before the next (unused) track starts.
+      const fades = edgeFades(index, sources.length, track.durationSeconds, d)
       const name = numbered('fade', index)
       const filters = await graph(`fade-${index}`, `[0:a:0]${fades.length ? fades.join(',') : 'anull'},asetpts=N/SR/TB[out]`)
       await runTool(req.tools.ffmpeg, [...base, ...input(track.path), ...filters, ...pcm, file(name)], { signal: req.signal, onProgress })
@@ -297,12 +309,9 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
   // Only engine-generated short ASCII basenames enter this demuxer. User paths never enter its grammar.
   const manifest = file('playlist.ffconcat')
   await writeFile(manifest, `ffconcat version 1.0\n${parts.map(name => `file '${name}'`).join('\n')}\n`, { encoding: 'utf8', flag: 'wx' })
-  if (draft.fadeInSeconds > 0) finish.push(`afade=t=in:st=0:d=${decimal(draft.fadeInSeconds)}:curve=qsin`)
-  if (draft.fadeOutSeconds > 0) finish.push(`afade=t=out:st=${decimal(timeline.outputSeconds - draft.fadeOutSeconds)}:d=${decimal(draft.fadeOutSeconds)}:curve=qsin`)
-  finish.push('alimiter=limit=0.89125094:level=false:latency=true', 'asetpts=N/SR/TB')
-  const finishGraph = await graph('master', `[0:a:0]${finish.join(',')}[out]`)
+  const finishGraph = await graph('master', `[0:a:0]${[...trim, ...masterTail(draft, timeline.outputSeconds)].join(',')}[out]`)
   await runTool(req.tools.ffmpeg, [...base, '-f', 'concat', '-safe', '1', ...input(manifest), ...finishGraph, ...pcm, master], {
-    signal: req.signal, onProgress: seconds => notify('mixing', 0.52 + 0.08 * Math.min(1, seconds / timeline.outputSeconds), draft.durationMode === 'all' ? '完整播放列表、首尾淡化与防削波' : '裁切目标时长、首尾淡化与防削波')
+    signal: req.signal, onProgress: seconds => notify('mixing', 0.52 + 0.08 * share(seconds, timeline.outputSeconds), draft.durationMode === 'all' ? '完整播放列表、首尾淡化与防削波' : '裁切目标时长、首尾淡化与防削波')
   })
   }
   const masterInfo = await probeMedia(req.tools, master, req.signal, false, threads)
@@ -316,7 +325,7 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     filePath = file('preview.partial.wav')
     expectedSeconds = window.duration
     await runTool(req.tools.ffmpeg, [...base, '-ss', decimal(window.start), ...input(master), '-t', decimal(window.duration), '-map', '0:a:0', '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-map_metadata', '-1', filePath], {
-      signal: req.signal, onProgress: seconds => notify('encoding', 0.60 + 0.35 * Math.min(1, seconds / expectedSeconds), '生成与成片相同的连接处试听')
+      signal: req.signal, onProgress: seconds => notify('encoding', 0.60 + 0.35 * share(seconds, expectedSeconds), '生成与成片相同的连接处试听')
     })
   } else {
     filePath = file('video.partial.mp4')
@@ -329,7 +338,7 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
       await runTool(req.tools.ffmpeg, [...base, '-loop', '1', '-framerate', '30', '-t', decimal(videoSeconds), ...input(req.imagePath!), ...input(master), '-map', '0:v:0', '-map', '1:a:0',
         '-vf', staticFilter(draft.fit), ...videoEncoderArgs(encoder, threads),
         '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-map_metadata', '-1', '-movflags', '+faststart', filePath
-      ], { signal: req.signal, diagnostic: { stage: 'encode', encoder }, onProgress: seconds => notify('encoding', 0.60 + 0.35 * Math.min(1, seconds / expectedSeconds), `连续 ${encoder} 编码 1920×1080 静态画面；完整音乐仅播放一次`) })
+      ], { signal: req.signal, diagnostic: { stage: 'encode', encoder }, onProgress: seconds => notify('encoding', 0.60 + 0.35 * share(seconds, expectedSeconds), `连续 ${encoder} 编码 1920×1080 静态画面；完整音乐仅播放一次`) })
     }
     cpuFallback = async (): Promise<void> => {
       checkAbort(req)
@@ -348,26 +357,26 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     }
   }
   const validate = async (): Promise<Awaited<ReturnType<typeof probeMedia>>> => {
-  clock.enter('validate')
-  notify('validating', 0.96, '校验成片流、时长与完整解码')
-  const result = await probeMedia(req.tools, filePath, req.signal, false, threads)
-  const audio = result.streams.filter(stream => stream.codec_type === 'audio')
-  const video = result.streams.filter(stream => stream.codec_type === 'video')
-  if (audio.length !== 1 || audio[0].sample_rate !== '48000' || audio[0].channels !== 2 || Math.abs(result.durationSeconds - expectedSeconds) > 0.1) throw new AppError('输出音轨、声道或时长校验失败。')
-  if (req.minimumSeconds !== undefined && (result.durationSeconds + 1 / RATE < req.minimumSeconds
-    || (audio[0].duration !== undefined && Number(audio[0].duration) + 1 / RATE < req.minimumSeconds))) throw new AppError('输出实际时长未达到最短时长，已阻止发布。')
-  if (req.kind === 'video') {
-    if (result.streams.length !== 2 || video.length !== 1 || video[0].codec_name !== 'h264' || video[0].width !== 1920 || video[0].height !== 1080
-      || video[0].pix_fmt !== 'yuv420p' || video[0].r_frame_rate !== '30/1' || audio[0].codec_name !== 'aac'
-      || !video[0].duration || Math.abs(Number(video[0].duration) - expectedSeconds) > 0.1) throw new AppError('视频编码、画面尺寸、帧率或时长校验失败。')
-  } else if (video.length || result.streams.length !== 1 || audio[0].codec_name !== 'pcm_s16le') throw new AppError('试听文件格式校验失败。')
-  const decoded = await runTool(req.tools.ffmpeg, [...base, '-xerror', '-err_detect', 'explode', ...input(filePath), '-map', '0:a:0', ...(req.kind === 'video' ? ['-map', '0:v:0', '-fps_mode', 'passthrough'] : []), '-f', 'null', '-'], {
-    signal: req.signal, onProgress: seconds => notify('validating', 0.96 + 0.03 * Math.min(1, seconds / expectedSeconds), '完整解码检查（尚未提交最终文件）')
-  })
-  if (req.kind === 'video') {
-    const frames = [...decoded.stdout.matchAll(/^frame=(\d+)\s*$/gm)].at(-1)
-    if (!frames || Number(frames[1]) !== Math.ceil(samples(expectedSeconds) * 30 / RATE)) throw new AppError('完整解码帧数校验失败，已阻止发布。')
-  }
+    clock.enter('validate')
+    notify('validating', 0.96, '校验成片流、时长与完整解码')
+    const result = await probeMedia(req.tools, filePath, req.signal, false, threads)
+    const audio = result.streams.filter(stream => stream.codec_type === 'audio')
+    const video = result.streams.filter(stream => stream.codec_type === 'video')
+    if (audio.length !== 1 || audio[0].sample_rate !== '48000' || audio[0].channels !== 2 || Math.abs(result.durationSeconds - expectedSeconds) > 0.1) throw new AppError('输出音轨、声道或时长校验失败。')
+    if (req.minimumSeconds !== undefined && (result.durationSeconds + 1 / RATE < req.minimumSeconds
+      || (audio[0].duration !== undefined && Number(audio[0].duration) + 1 / RATE < req.minimumSeconds))) throw new AppError('输出实际时长未达到最短时长，已阻止发布。')
+    if (req.kind === 'video') {
+      if (result.streams.length !== 2 || video.length !== 1 || video[0].codec_name !== 'h264' || video[0].width !== 1920 || video[0].height !== 1080
+        || video[0].pix_fmt !== 'yuv420p' || video[0].r_frame_rate !== '30/1' || audio[0].codec_name !== 'aac'
+        || !video[0].duration || Math.abs(Number(video[0].duration) - expectedSeconds) > 0.1) throw new AppError('视频编码、画面尺寸、帧率或时长校验失败。')
+    } else if (video.length || result.streams.length !== 1 || audio[0].codec_name !== 'pcm_s16le') throw new AppError('试听文件格式校验失败。')
+    const decoded = await runTool(req.tools.ffmpeg, [...base, '-xerror', '-err_detect', 'explode', ...input(filePath), '-map', '0:a:0', ...(req.kind === 'video' ? ['-map', '0:v:0', '-fps_mode', 'passthrough'] : []), '-f', 'null', '-'], {
+      signal: req.signal, onProgress: seconds => notify('validating', 0.96 + 0.03 * share(seconds, expectedSeconds), '完整解码检查（尚未提交最终文件）')
+    })
+    if (req.kind === 'video') {
+      const frames = [...decoded.stdout.matchAll(/^frame=(\d+)\s*$/gm)].at(-1)
+      if (!frames || Number(frames[1]) !== Math.ceil(samples(expectedSeconds) * 30 / RATE)) throw new AppError('完整解码帧数校验失败，已阻止发布。')
+    }
     return result
   }
   let result: Awaited<ReturnType<typeof probeMedia>>
@@ -378,12 +387,10 @@ async function renderAttempt(req: RenderRequest, clock: RenderClock, context: { 
     await cpuFallback()
     result = await validate()
   }
-  for (const source of sources) {
+  for (const source of inputs) {
     context.assetId = source.id
-    if (await hashMedia(source.path, req.signal) !== sourceHashes.get(source.path)) throw new AppError('合成过程中音乐素材发生变化，已阻止发布。')
+    if (await hashMedia(source.path, req.signal) !== sourceHashes.get(source.path)) throw new AppError(source.changed)
   }
-  context.assetId = draft.imageId
-  if (req.kind === 'video' && await hashMedia(req.imagePath!, req.signal) !== sourceHashes.get(req.imagePath!)) throw new AppError('合成过程中图片素材发生变化，已阻止发布。')
   context.assetId = undefined
   checkAbort(req)
   return { filePath, durationSeconds: result.durationSeconds, timeline }

@@ -154,6 +154,11 @@ async function executeTool(executable: string, args: string[], options: ToolOpti
   })
 }
 
+/** Names absent from an `ffmpeg -encoders` / `-filters` listing. */
+function unlisted(listing: string, names: string[]): string[] {
+  return names.filter(name => !new RegExp(`^\\s*[A-Z.]+\\s+${name}\\s`, 'm').test(listing))
+}
+
 export async function discoverTools(customPath?: string): Promise<VideoToolsStatus> {
   const candidates: string[] = []
   if (customPath !== undefined) candidates.push(customPath)
@@ -175,8 +180,7 @@ export async function discoverTools(customPath?: string): Promise<VideoToolsStat
       if (!/^ffmpeg version\s+\S+/m.test(version.stdout) || !/^ffprobe version\s+\S+/m.test(probeVersion.stdout)) throw new AppError('所选工具没有返回有效的 FFmpeg / FFprobe 版本。')
       const encoders = await runTool(ffmpeg, ['-hide_banner', '-encoders'], options)
       const filters = await runTool(ffmpeg, ['-hide_banner', '-filters'], options)
-      const missing = ['libx264', 'aac'].filter(name => !new RegExp(`^\\s*[A-Z.]+\\s+${name}\\s`, 'm').test(encoders.stdout))
-      missing.push(...['acrossfade', 'afade', 'loudnorm', 'alimiter', 'scale', 'pad', 'crop'].filter(name => !new RegExp(`^\\s*[A-Z.]+\\s+${name}\\s`, 'm').test(filters.stdout)))
+      const missing = [...unlisted(encoders.stdout, ['libx264', 'aac']), ...unlisted(filters.stdout, ['acrossfade', 'afade', 'loudnorm', 'alimiter', 'scale', 'pad', 'crop'])]
       if (missing.length) throw new AppError(`FFmpeg 缺少必要编码器或滤镜：${missing.join('、')}。请安装完整版本。`)
       return { available: true, ffmpeg, ffprobe, version: version.stdout.split(/\r?\n/)[0].slice(0, 500), message: 'FFmpeg / FFprobe 和所需编码器、滤镜已就绪。' }
     } catch (error) {
